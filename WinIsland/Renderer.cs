@@ -161,6 +161,7 @@ public sealed class Renderer
 
         canvas.Clear(SKColors.Transparent);
         UpdateTheme();
+        TrackMedia();
 
         if (_state.View != _lastView)
         {
@@ -273,65 +274,145 @@ public sealed class Renderer
 
     private void DrawBody(SKRect rect, float radius, float e)
     {
-        // Soft drop shadow.
+        // Compact: pure black, tight shadow, no glow (Dynamic Island look).
+        // Expanded: softer depth plus the album-art ambience.
         using (var shadow = new SKPaint
         {
             IsAntialias = true,
-            Color = new SKColor(0, 0, 0, 150),
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (10 + 8 * e) * S),
+            Color = new SKColor(0, 0, 0, (byte)(95 + 55 * e)),
+            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (5 + 13 * e) * S),
         })
         {
-            var sr = new SKRect(rect.Left + 4 * S, rect.Top + 6 * S, rect.Right - 4 * S, rect.Bottom + 8 * S);
+            var sr = new SKRect(rect.Left + 3 * S, rect.Top + (3 + 3 * e) * S, rect.Right - 3 * S, rect.Bottom + (3 + 5 * e) * S);
             _c.DrawRoundRect(sr, radius, radius, shadow);
         }
 
-        // Colored ambience bleeding out under the pill while music plays.
-        if (_glow > 0.01f)
+        float glow = _glow * e;
+        if (glow > 0.01f)
         {
             using var g = new SKPaint
             {
                 IsAntialias = true,
-                Color = _theme.WithAlpha((byte)(70 * _glow)),
+                Color = _theme.WithAlpha((byte)(70 * glow)),
                 MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 22 * S),
             };
             var gr = new SKRect(rect.Left + 14 * S, rect.Top + 10 * S, rect.Right - 14 * S, rect.Bottom + 10 * S);
             _c.DrawRoundRect(gr, radius, radius, g);
         }
 
-        // Near-black body with a very gentle vertical falloff.
         using (var body = new SKPaint { IsAntialias = true })
         {
             body.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
-                new[] { new SKColor(16, 16, 19), new SKColor(4, 4, 6) },
+                new[] { Lerp(SKColors.Black, new SKColor(16, 16, 19), e), Lerp(SKColors.Black, new SKColor(4, 4, 6), e) },
                 new[] { 0f, 1f }, SKShaderTileMode.Clamp);
             _c.DrawRoundRect(rect, radius, radius, body);
         }
 
-        // Album-art tint washing in from the artwork corner.
-        if (_glow > 0.01f)
+        if (glow > 0.01f)
         {
             _c.Save();
             _c.ClipRoundRect(new SKRoundRect(rect, radius, radius), SKClipOperation.Intersect, true);
             using var tint = new SKPaint { IsAntialias = true };
             var center = new SKPoint(rect.Left + Math.Min(rect.Width * 0.25f, 90 * S), rect.Top + 20 * S);
             float rad = Math.Max(rect.Width, rect.Height) * 0.95f;
-            byte ta = (byte)((40 + 22 * e) * _glow);
             tint.Shader = SKShader.CreateRadialGradient(center, rad,
-                new[] { _theme.WithAlpha(ta), _theme.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+                new[] { _theme.WithAlpha((byte)(62 * glow)), _theme.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
             _c.DrawRect(rect, tint);
             _c.Restore();
         }
 
-        // Hairline rim, a touch brighter on the top edge.
+        // Hairline rim: barely-there on the compact pill, a bit of top light when open.
         using (var rim = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1f * S })
         {
             rim.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
-                new[] { White(0.16f), White(0.05f) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+                new[] { White(0.07f + 0.09f * e), White(0.04f + 0.01f * e) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
             var inset = SKRect.Inflate(rect, -0.5f * S, -0.5f * S);
             _c.DrawRoundRect(inset, radius - 0.5f * S, radius - 0.5f * S, rim);
         }
+    }
+
+    // =====================================================================
+    // Track-change tracking (drives the swap animations)
+    // =====================================================================
+
+    private MediaSnapshot _curMedia = new(), _prevMedia = new();
+    private string _curTextKey = "";
+    private double _textChangedAt = -10;
+    private SKImage? _curArt, _prevArt;
+    private double _artChangedAt = -10;
+    private int _trackDir = 1;
+
+    private void TrackMedia()
+    {
+        var m = _state.Media;
+        bool has = m.HasSession && !string.IsNullOrEmpty(m.Title);
+        string key = has ? m.ArtKey : "";
+        if (key != _curTextKey)
+        {
+            if (_curTextKey != "" && key != "")
+            {
+                _prevMedia = _curMedia;
+                _textChangedAt = _time;
+                bool recentSkip = DateTime.UtcNow.Ticks - _state.SkipTicks < TimeSpan.FromSeconds(4).Ticks;
+                _trackDir = recentSkip ? _state.SkipDir : 1;
+            }
+            _curTextKey = key;
+        }
+        _curMedia = m;
+
+        var art = has ? m.Art : null;
+        if (!ReferenceEquals(art, _curArt))
+        {
+            // Animate real swaps; skip the very first artwork appearing at startup.
+            bool animate = _curArt != null || _time - _textChangedAt < 2;
+            _prevArt = _curArt;
+            _curArt = art;
+            _artChangedAt = animate ? _time : -10;
+        }
+
+        if (TextT < 1 || ArtT < 1) _animating = true;
+    }
+
+    private float TextT => Clamp01((float)((_time - _textChangedAt) / 0.42));
+    private float ArtT => Clamp01((float)((_time - _artChangedAt) / 0.55));
+    private static float EaseInOut(float t) => t < 0.5f ? 4 * t * t * t : 1 - MathF.Pow(-2 * t + 2, 3) / 2;
+    private static SKColor Fade(SKColor c, float k) => c.WithAlpha((byte)(c.Alpha * Clamp01(k)));
+
+    /// <summary>Artwork (or placeholder) with the slide-through swap when the track changes.</summary>
+    private void DrawCover(SKRect r, float radius, float placeholderIcon, bool slide = true)
+    {
+        float t = EaseInOut(ArtT);
+        if (t >= 1f)
+        {
+            CoverImage(_curArt, r, radius, placeholderIcon);
+            return;
+        }
+        if (!slide)
+        {
+            // Small artwork: cross-fade (sliding reads as noise at this size).
+            CoverImage(_prevArt, r, radius, placeholderIcon);
+            BeginLayer(t, 0);
+            CoverImage(_curArt, r, radius, placeholderIcon);
+            _c.Restore();
+            return;
+        }
+        _c.Save();
+        _c.ClipRoundRect(new SKRoundRect(r, radius, radius), SKClipOperation.Intersect, true);
+        float w = r.Width + 10 * S;
+        var oldR = r; oldR.Offset(-_trackDir * w * t, 0);
+        var newR = r; newR.Offset(_trackDir * w * (1 - t), 0);
+        CoverImage(_prevArt, oldR, radius, placeholderIcon);
+        CoverImage(_curArt, newR, radius, placeholderIcon);
+        _c.Restore();
+    }
+
+    private void CoverImage(SKImage? img, SKRect r, float radius, float placeholderIcon)
+    {
+        if (img != null) { DrawRoundImage(img, r, radius); return; }
+        RoundRect(r, radius, new SKColor(40, 40, 44));
+        Icon("\uE8D6", r.MidX, r.MidY, placeholderIcon, White(0.4f));
     }
 
     // =====================================================================
@@ -350,69 +431,124 @@ public sealed class Renderer
         CompactIdle(r);
     }
 
+    /// <summary>
+    /// Dynamic-Island style: artwork on the leading edge, live waveform in the
+    /// album color on the trailing edge, title gliding in between.
+    /// </summary>
     private void CompactMusic(SKRect r, MediaSnapshot media)
     {
         float midY = r.MidY;
-        float artSize = 26 * S;
-        float left = r.Left + 8 * S;
+        float artSize = 24 * S;
+        var ar = new SKRect(r.Left + 9 * S, midY - artSize / 2, r.Left + 9 * S + artSize, midY + artSize / 2);
 
-        var ar = new SKRect(left, midY - artSize / 2, left + artSize, midY + artSize / 2);
-        if (media.Art != null) DrawRoundImage(media.Art, ar, 8 * S);
-        else
-        {
-            RoundRect(ar, 8 * S, _theme.WithAlpha(50));
-            Icon("\uE8D6", ar.MidX, ar.MidY, 13 * S, _theme);
-        }
-        left = ar.Right + 10 * S;
+        // New artwork pops in with a small overshoot.
+        float at = ArtT;
+        float pop = at >= 1 ? 1 : 0.75f + 0.25f * EaseOutBack(at);
+        DrawCover(SKRect.Inflate(ar, -(1 - pop) * artSize / 2, -(1 - pop) * artSize / 2), 6.5f * S, 11 * S, slide: false);
 
-        float rightEdge = r.Right - 14 * S;
+        float rightEdge = r.Right - 13 * S;
         float blockW;
         if (_state.TimerRunning)
         {
             var tc = (SKColor)(uint)_state.TimerAccentArgb;
             string t = PomodoroTimer.Format(_state.TimerRemaining);
-            float tw = Measure(t, _display, 13 * S);
-            float ringR = 6.5f * S;
+            float tw = Measure(t, _display, 12.5f * S);
+            float ringR = 6 * S;
             blockW = tw + ringR * 2 + 6 * S;
             MiniRing(rightEdge - blockW + ringR, midY, ringR, TimerProgress(), tc);
-            Text(t, rightEdge, Base(midY, 13), _display, 13 * S, Fg, SKTextAlign.Right);
+            Text(t, rightEdge, Base(midY, 12.5f), _display, 12.5f * S, Fg, SKTextAlign.Right);
         }
         else
         {
-            blockW = DrawBars(rightEdge, midY, media.IsPlaying);
+            blockW = Waveform(rightEdge, midY, media.IsPlaying, _theme, 1f, "wf");
         }
 
-        float titleMax = rightEdge - blockW - 10 * S - left;
-        string title = Truncate(media.Title, _textSemi, 13 * S, Math.Max(40 * S, titleMax));
-        Text(title, left, Base(midY, 13), _textSemi, 13 * S, media.IsPlaying ? Fg : Fg2);
-
-        // Thin progress line tucked under the content.
-        if (media.DurationSec > 0)
-        {
-            float prog = Clamp01((float)(ComputeElapsed(media) / media.DurationSec));
-            float lx = ar.Right + 10 * S, rx = r.Right - 18 * S;
-            float y = r.Bottom - 4 * S;
-            RoundRect(new SKRect(lx, y - 1 * S, rx, y + 1 * S), 1 * S, White(0.09f));
-            if (prog > 0)
-                RoundRect(new SKRect(lx, y - 1 * S, lx + (rx - lx) * prog, y + 1 * S), 1 * S, _theme);
-        }
+        float x0 = ar.Right + 10 * S, x1 = rightEdge - blockW - 10 * S;
+        float tt = EaseOut(TextT);
+        float outA = 1 - Clamp01(tt * 2.2f), inA = Clamp01((tt - 0.2f) / 0.8f);
+        if (outA > 0 && !string.IsNullOrEmpty(_prevMedia.Title))
+            Marquee(_prevMedia.Title, x0, x1, Base(midY, 12.5f) - 9 * S * tt, _textSemi, 12.5f * S,
+                Fade(Fg, outA), run: false);
+        var col = media.IsPlaying ? Fg : Fg2;
+        Marquee(media.Title, x0, x1, Base(midY, 12.5f) + 9 * S * (1 - tt), _textSemi, 12.5f * S,
+            Fade(col, inA), run: media.IsPlaying && tt >= 1);
     }
 
-    /// <summary>Small animated level bars (Live-Activity style). Returns the block width.</summary>
-    private float DrawBars(float right, float midY, bool playing)
+    private static float EaseOutBack(float t)
     {
-        const int n = 4;
-        float bw = 2.6f * S, gap = 2.4f * S, maxH = 14 * S, minH = 3 * S;
+        const float c1 = 1.70158f, c3 = c1 + 1;
+        return 1 + c3 * MathF.Pow(t - 1, 3) + c1 * MathF.Pow(t - 1, 2);
+    }
+
+    private double _marqueeStart;
+    private string _marqueeText = "";
+
+    /// <summary>
+    /// Single-line text that, when too long, scrolls left in a loop with soft
+    /// faded edges (pausing at the start of each cycle). Static + ellipsis when
+    /// <paramref name="run"/> is false.
+    /// </summary>
+    private void Marquee(string s, float x0, float x1, float baseline, SKTypeface tf, float size, SKColor color, bool run)
+    {
+        float avail = x1 - x0;
+        if (avail <= 4 * S || color.Alpha == 0) return;
+        float tw = Measure(s, tf, size);
+        if (tw <= avail || !run)
+        {
+            Text(Truncate(s, tf, size, avail), x0, baseline, tf, size, color);
+            return;
+        }
+
+        if (s != _marqueeText) { _marqueeText = s; _marqueeStart = _time; }
+        float gap = 40 * S, speed = 24 * S;
+        const double pause = 2.4;
+        double cycle = (tw + gap) / speed;
+        double t = (_time - _marqueeStart) % (cycle + pause);
+        float off = t < pause ? 0 : (float)((t - pause) * speed);
+        _animating = true;
+
+        var band = new SKRect(x0, baseline - size * 1.2f, x1, baseline + size * 0.5f);
+        _c.SaveLayer(band, null);
+        Text(s, x0 - off, baseline, tf, size, color);
+        Text(s, x0 - off + tw + gap, baseline, tf, size, color);
+
+        // Fade both edges (the leading one only while text is moving under it).
+        float fl = off > 0 ? 10 * S : 0, fr = 14 * S;
+        using (var mask = new SKPaint { BlendMode = SKBlendMode.DstIn })
+        {
+            mask.Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x1, 0),
+                new[] { SKColors.Transparent, SKColors.Black, SKColors.Black, SKColors.Transparent },
+                new[] { 0f, fl / avail, 1 - fr / avail, 1f }, SKShaderTileMode.Clamp);
+            _c.DrawRect(band, mask);
+        }
+        _c.Restore();
+    }
+
+    /// <summary>
+    /// Live-Activity waveform: five rounded bars, taller in the middle, moving
+    /// with layered sines; flat dots when paused. Returns the block width.
+    /// </summary>
+    private float Waveform(float right, float midY, bool playing, SKColor color, float scale, string key)
+    {
+        const int n = 5;
+        float bw = 2.8f * S * scale, gap = 2.4f * S * scale, maxH = 16 * S * scale, minH = 3 * S * scale;
+        float[] envelope = { 0.55f, 0.8f, 1f, 0.8f, 0.55f };
         float w = n * bw + (n - 1) * gap;
         float x = right - w;
+        float tm = (float)_time;
+        using var p = new SKPaint { IsAntialias = true };
         for (int i = 0; i < n; i++)
         {
-            float target = playing
-                ? 0.35f + 0.65f * (0.5f + 0.5f * MathF.Sin((float)_time * (5.1f + i * 1.7f) + i * 1.3f))
-                : 0.18f;
-            float v = Anim("bars." + i, target, playing ? 22 : 8);
+            float wave = 0.5f + 0.5f * (0.6f * MathF.Sin(tm * (6.3f + i * 1.1f) + i * 2.1f)
+                                       + 0.4f * MathF.Sin(tm * (9.7f - i * 0.8f) + i * 0.7f));
+            float target = playing ? (0.3f + 0.7f * wave) * envelope[i] : 0f;
+            float v = Anim($"{key}.{i}", target, playing ? 24 : 9);
             float h = minH + (maxH - minH) * v;
-            RoundRect(new SKRect(x, midY - h / 2, x + bw, midY + h / 2), bw / 2, _theme);
+            var br = new SKRect(x, midY - h / 2, x + bw, midY + h / 2);
+            p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, br.Top), new SKPoint(0, br.Bottom),
+                new[] { Lerp(color, SKColors.White, 0.25f), color }, null, SKShaderTileMode.Clamp);
+            p.Color = SKColors.White.WithAlpha(playing ? (byte)255 : (byte)150);
+            _c.DrawRoundRect(br, bw / 2, bw / 2, p);
             x += bw + gap;
         }
         return w;
@@ -482,6 +618,8 @@ public sealed class Renderer
 
     private void DrawAlert(SKRect r, AlertInfo alert)
     {
+        if (alert.Image != null && alert.Progress == null) { NowPlayingAlert(r, alert); return; }
+
         float box = 38 * S;
         float left = r.Left + 12 * S;
         var ir = new SKRect(left, r.MidY - box / 2, left + box, r.MidY + box / 2);
@@ -521,6 +659,28 @@ public sealed class Renderer
         {
             Text(Truncate(alert.Title, _textSemi, 13 * S, max), tx, Base(r.MidY, 13), _textSemi, 13 * S, Fg);
         }
+    }
+
+    /// <summary>Track-change bubble: artwork, title/artist and a live waveform.</summary>
+    private void NowPlayingAlert(SKRect r, AlertInfo alert)
+    {
+        float box = 42 * S;
+        var ir = new SKRect(r.Left + 10 * S, r.MidY - box / 2, r.Left + 10 * S + box, r.MidY + box / 2);
+        float at = ArtT;
+        float pop = at >= 1 ? 1 : 0.8f + 0.2f * EaseOutBack(at);
+        DrawCover(SKRect.Inflate(ir, -(1 - pop) * box / 2, -(1 - pop) * box / 2), 10 * S, 16 * S, slide: false);
+
+        var color = _state.Settings.UseArtColor ? _theme : Accent;
+        float right = r.Right - 18 * S;
+        float wfW = Waveform(right, r.MidY, _state.Media.IsPlaying, color, 1.1f, "wfa");
+
+        float tx = ir.Right + 12 * S;
+        float max = right - wfW - 14 * S - tx;
+        float tt = EaseOut(TextT);
+        float lift = 8 * S * (1 - tt);
+        Text(Truncate(alert.Title, _textSemi, 13.5f * S, max), tx, r.MidY - 2 * S + lift, _textSemi, 13.5f * S, Fade(Fg, tt));
+        if (!string.IsNullOrEmpty(alert.Subtitle))
+            Text(Truncate(alert.Subtitle!, _text, 11.5f * S, max), tx, r.MidY + 14 * S + lift, _text, 11.5f * S, Fade(Fg2, tt));
     }
 
     // =====================================================================
@@ -605,12 +765,7 @@ public sealed class Renderer
         float playing = Anim("music.playing", has && media.IsPlaying ? 1 : 0, 9);
         float inset = (1 - playing) * 7 * S;
         var shown = SKRect.Inflate(ar, -inset, -inset);
-        if (has && media.Art != null) DrawRoundImage(media.Art, shown, artR);
-        else
-        {
-            RoundRect(shown, artR, White(0.09f));
-            Icon("\uE8D6", shown.MidX, shown.MidY, 38 * S, White(0.32f));
-        }
+        DrawCover(shown, artR, 38 * S);
         using (var edge = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1 * S, Color = White(0.08f) })
             _c.DrawRoundRect(shown, artR, artR, edge);
 
@@ -628,9 +783,12 @@ public sealed class Renderer
         }
 
         float w = x1 - x0;
-        Text(Truncate(media.Title, _displayBold, 16.5f * S, w), x0, top + 20 * S, _displayBold, 16.5f * S, Fg);
-        string artist = string.IsNullOrEmpty(media.Artist) ? "—" : media.Artist;
-        Text(Truncate(artist, _text, 13 * S, w), x0, top + 40 * S, _text, 13 * S, Fg2);
+        // Title/artist: the outgoing pair drifts up and fades, the new one rises in.
+        float tt = EaseOut(TextT);
+        float outA = 1 - Clamp01(tt * 2.2f), inA = Clamp01((tt - 0.2f) / 0.8f);
+        if (outA > 0 && !string.IsNullOrEmpty(_prevMedia.Title))
+            DrawTitleBlock(_prevMedia, x0, w, top - 10 * S * tt, outA);
+        DrawTitleBlock(media, x0, w, top + 10 * S * (1 - tt), inA);
 
         // ---- scrubber: thin bar that thickens under the cursor, no knob ----
         double dur = media.DurationSec;
@@ -675,6 +833,14 @@ public sealed class Renderer
             TransportButton(cx, cy, 24 * S, 26 * S, () => _act.MediaControl("toggle"), DrawPlay);
 
         DrawVolume(x0, x1, ar.Bottom - 8 * S);
+    }
+
+    private void DrawTitleBlock(MediaSnapshot m, float x0, float w, float top, float alpha)
+    {
+        if (alpha <= 0.01f) return;
+        Text(Truncate(m.Title, _displayBold, 16.5f * S, w), x0, top + 20 * S, _displayBold, 16.5f * S, Fade(Fg, alpha));
+        string artist = string.IsNullOrEmpty(m.Artist) ? "—" : m.Artist;
+        Text(Truncate(artist, _text, 13 * S, w), x0, top + 40 * S, _text, 13 * S, Fade(Fg2, alpha));
     }
 
     /// <summary>A borderless transport control with a press-scale and hover circle.</summary>
@@ -770,15 +936,14 @@ public sealed class Renderer
 
     // ---- blurred-artwork backdrop ----
 
-    private SKImage? _backdropSrc, _backdrop;
+    private readonly List<(SKImage src, SKImage blurred)> _backdrops = new();
 
-    /// <summary>A tiny, blurred, saturated copy of the artwork (rebuilt only when the art changes).</summary>
+    /// <summary>A tiny, blurred, saturated copy of the artwork (cached for the last two artworks).</summary>
     private SKImage? Backdrop(SKImage art)
     {
-        if (ReferenceEquals(art, _backdropSrc) && _backdrop != null) return _backdrop;
-        _backdrop?.Dispose();
-        _backdrop = null;
-        _backdropSrc = art;
+        foreach (var (src, blurred) in _backdrops)
+            if (ReferenceEquals(src, art)) return blurred;
+        SKImage? made = null;
         try
         {
             const int N = 64;
@@ -799,10 +964,15 @@ public sealed class Renderer
                 ImageFilter = SKImageFilter.CreateBlur(7, 7, SKShaderTileMode.Clamp),
             };
             surf.Canvas.DrawImage(art, new SKRect(-8, -8, N + 8, N + 8), paint);
-            _backdrop = surf.Snapshot();
+            made = surf.Snapshot();
         }
-        catch { _backdrop = null; }
-        return _backdrop;
+        catch { made = null; }
+        if (made != null)
+        {
+            _backdrops.Add((art, made));
+            while (_backdrops.Count > 2) { _backdrops[0].blurred.Dispose(); _backdrops.RemoveAt(0); }
+        }
+        return made;
     }
 
     /// <summary>Paints the blurred artwork behind the whole panel while on the Music tab.</summary>
@@ -816,8 +986,18 @@ public sealed class Renderer
         var img = Backdrop(media.Art);
         if (img == null) return;
 
+        var dst = SKRect.Inflate(rect, 20 * S, 20 * S);
+        // Cross-fade from the previous track's backdrop during the swap.
+        float t = EaseInOut(ArtT);
+        if (t < 1 && _prevArt != null && Backdrop(_prevArt) is { } prev)
+        {
+            using var pp = new SKPaint { FilterQuality = SKFilterQuality.High, Color = SKColors.White.WithAlpha((byte)(255 * a)) };
+            _c.DrawImage(prev, FitCover(prev.Width, prev.Height, dst), pp);
+            a *= t;
+        }
         using (var p = new SKPaint { FilterQuality = SKFilterQuality.High, Color = SKColors.White.WithAlpha((byte)(255 * a)) })
-            _c.DrawImage(img, FitCover(img.Width, img.Height, SKRect.Inflate(rect, 20 * S, 20 * S)), p);
+            _c.DrawImage(img, FitCover(img.Width, img.Height, dst), p);
+        a = on * alpha;
 
         // Darken for legibility: lighter at the top, deeper toward the tab bar.
         using var shade = new SKPaint();

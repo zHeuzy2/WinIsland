@@ -39,14 +39,144 @@ public sealed class SystemHudService
 
     private async Task VolumeLoopAsync()
     {
-        try { _endpoint = GetEndpointVolume(); }
+        try { _endpoint = GetEndpointVolume(out _sessionManager); }
         catch { return; } // audio device unavailable
 
         while (true)
         {
-            try { ApplyPending(); PollVolume(); }
+            try
+            {
+                if (DateTime.UtcNow - _lastResolve > TimeSpan.FromSeconds(1)) ResolveAppSessions();
+                ApplyPending();
+                PollVolume();
+                PublishScopedVolume();
+            }
             catch { /* keep polling; device may have changed */ }
             await _volumeSignal.WaitAsync(150);
+        }
+    }
+
+    // ---- per-app volume (the media player's own audio sessions) ----
+
+    private IAudioSessionManager2? _sessionManager;
+    private readonly List<ISimpleAudioVolume> _appVolumes = new();
+    private DateTime _lastResolve = DateTime.MinValue;
+    private readonly Dictionary<uint, string> _procNames = new();
+    private static readonly uint OwnPid = (uint)Environment.ProcessId;
+
+    /// <summary>
+    /// Finds the audio sessions that belong to the app driving the current media
+    /// session (matched by process name / package against its AppUserModelId).
+    /// When nothing matches, the slider falls back to the master volume.
+    /// </summary>
+    private void ResolveAppSessions()
+    {
+        _lastResolve = DateTime.UtcNow;
+        foreach (var v in _appVolumes) Release(v);
+        _appVolumes.Clear();
+
+        string aumid = _state.Media.HasSession ? _state.Media.SourceApp : "";
+        if (_sessionManager == null || string.IsNullOrWhiteSpace(aumid)) return;
+
+        // "Spotify.exe" -> "spotify"; "Chrome" -> "chrome";
+        // "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify" -> package "spotifyab.spotifymusic".
+        string? package = null, exe;
+        int bang = aumid.IndexOf('!');
+        if (bang > 0)
+        {
+            string family = aumid[..bang];
+            int us = family.IndexOf('_');
+            package = (us > 0 ? family[..us] : family).ToLowerInvariant();
+            exe = aumid[(bang + 1)..].ToLowerInvariant();
+        }
+        else
+        {
+            exe = Path.GetFileNameWithoutExtension(aumid).ToLowerInvariant();
+        }
+
+        if (_sessionManager.GetSessionEnumerator(out var en) != 0 || en == null) return;
+        try
+        {
+            en.GetCount(out int count);
+            var active = new List<(ISimpleAudioVolume vol, string proc)>();
+            for (int i = 0; i < count; i++)
+            {
+                if (en.GetSession(i, out object o) != 0 || o == null) continue;
+                bool keep = false;
+                try
+                {
+                    var ctl = (IAudioSessionControl2)o;
+                    if (ctl.IsSystemSoundsSession() == 0) continue; // S_OK = system sounds
+                    ctl.GetProcessId(out uint pid);
+                    if (pid == 0 || pid == OwnPid) continue;
+                    string proc = ProcessName(pid);
+                    string ident = "";
+                    if (ctl.GetSessionIdentifier(out IntPtr p) == 0 && p != IntPtr.Zero)
+                    {
+                        ident = (Marshal.PtrToStringUni(p) ?? "").ToLowerInvariant();
+                        Marshal.FreeCoTaskMem(p);
+                    }
+
+                    bool match = proc == exe
+                        || ident.Contains("\\" + exe + ".exe")
+                        || (package != null && ident.Contains(package));
+                    if (match)
+                    {
+                        _appVolumes.Add((ISimpleAudioVolume)o);
+                        keep = true;
+                    }
+                    else if (ctl.GetState(out int st) == 0 && st == 1 /* active */)
+                    {
+                        active.Add(((ISimpleAudioVolume)o, proc));
+                        keep = true;
+                    }
+                }
+                catch { }
+                finally { if (!keep) Release(o); }
+            }
+
+            // AUMIDs that don't name the exe (e.g. Firefox uses a hash): if exactly
+            // one app is producing sound, that's almost certainly the player.
+            if (_appVolumes.Count == 0 && active.Select(a => a.proc).Distinct().Count() == 1)
+                _appVolumes.AddRange(active.Select(a => a.vol));
+            else
+                foreach (var a in active) Release(a.vol);
+        }
+        finally { Release(en); }
+    }
+
+    private string ProcessName(uint pid)
+    {
+        if (_procNames.TryGetValue(pid, out var n)) return n;
+        try { n = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
+        catch { n = ""; }
+        if (_procNames.Count > 200) _procNames.Clear();
+        _procNames[pid] = n;
+        return n;
+    }
+
+    private static void Release(object? o)
+    {
+        try { if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o); } catch { }
+    }
+
+    /// <summary>Publishes the app's volume when scoped, otherwise the master read by PollVolume.</summary>
+    private void PublishScopedVolume()
+    {
+        if (_appVolumes.Count == 0) { _state.VolumeIsApp = false; return; }
+        try
+        {
+            _appVolumes[0].GetMasterVolume(out float v);
+            _appVolumes[0].GetMute(out bool m);
+            _state.Volume = v;
+            _state.Muted = m;
+            _state.VolumeIsApp = true;
+        }
+        catch
+        {
+            // Session went away (app closed): re-resolve on the next tick.
+            _lastResolve = DateTime.MinValue;
+            _state.VolumeIsApp = false;
         }
     }
 
@@ -86,6 +216,28 @@ public sealed class SystemHudService
 
         // Changes made from inside the island shouldn't also pop the HUD.
         Interlocked.Exchange(ref _suppressHudUntil, DateTime.UtcNow.AddMilliseconds(900).Ticks);
+
+        // Scoped to the media app: only its sessions change, master stays put.
+        if (_appVolumes.Count > 0)
+        {
+            try
+            {
+                bool muted = false;
+                if (toggle) _appVolumes[0].GetMute(out muted);
+                foreach (var sv in _appVolumes)
+                {
+                    if (!float.IsNaN(v))
+                    {
+                        sv.SetMasterVolume(v, ref _eventContext);
+                        if (v > 0.001f) sv.SetMute(false, ref _eventContext);
+                    }
+                    if (toggle) sv.SetMute(!muted, ref _eventContext);
+                }
+                return;
+            }
+            catch { _lastResolve = DateTime.MinValue; /* fall through to master */ }
+        }
+
         if (!float.IsNaN(v))
         {
             _endpoint.SetMasterVolumeLevelScalar(v, ref _eventContext);
@@ -103,8 +255,11 @@ public sealed class SystemHudService
         if (_endpoint == null) return;
         if (_endpoint.GetMasterVolumeLevelScalar(out float vol) != 0) return;
         _endpoint.GetMute(out bool mute);
-        _state.Volume = vol;
-        _state.Muted = mute;
+        if (_appVolumes.Count == 0)
+        {
+            _state.Volume = vol;
+            _state.Muted = mute;
+        }
 
         // Prime on the first read so we don't flash a HUD at startup.
         if (!_primedVolume)
@@ -194,13 +349,72 @@ public sealed class SystemHudService
 
     // ---- Core Audio COM plumbing ----
 
-    private static IAudioEndpointVolume GetEndpointVolume()
+    private static IAudioEndpointVolume GetEndpointVolume(out IAudioSessionManager2? sessions)
     {
         var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
         enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out IMMDevice device);
         var iid = typeof(IAudioEndpointVolume).GUID;
         device.Activate(ref iid, 0x17 /* CLSCTX_ALL */, IntPtr.Zero, out object o);
+
+        sessions = null;
+        try
+        {
+            var sid = typeof(IAudioSessionManager2).GUID;
+            if (device.Activate(ref sid, 0x17, IntPtr.Zero, out object sm) == 0)
+                sessions = (IAudioSessionManager2)sm;
+        }
+        catch { /* per-app volume unavailable; master still works */ }
         return (IAudioEndpointVolume)o;
+    }
+
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionManager2
+    {
+        [PreserveSig] int GetAudioSessionControl(IntPtr sessionGuid, int flags, out IntPtr control);
+        [PreserveSig] int GetSimpleAudioVolume(IntPtr sessionGuid, int flags, out IntPtr volume);
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
+        // remaining methods unused
+    }
+
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionEnumerator
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetSession(int index, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+    }
+
+    [ComImport, Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionControl2
+    {
+        // IAudioSessionControl
+        [PreserveSig] int GetState(out int state);
+        [PreserveSig] int GetDisplayName(out IntPtr name);
+        [PreserveSig] int SetDisplayName(IntPtr value, IntPtr eventContext);
+        [PreserveSig] int GetIconPath(out IntPtr path);
+        [PreserveSig] int SetIconPath(IntPtr value, IntPtr eventContext);
+        [PreserveSig] int GetGroupingParam(out Guid groupingParam);
+        [PreserveSig] int SetGroupingParam(IntPtr guid, IntPtr eventContext);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr client);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr client);
+        // IAudioSessionControl2
+        [PreserveSig] int GetSessionIdentifier(out IntPtr id);
+        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr id);
+        [PreserveSig] int GetProcessId(out uint pid);
+        [PreserveSig] int IsSystemSoundsSession();
+        [PreserveSig] int SetDuckingPreference([MarshalAs(UnmanagedType.Bool)] bool optOut);
+    }
+
+    [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISimpleAudioVolume
+    {
+        [PreserveSig] int SetMasterVolume(float level, ref Guid eventContext);
+        [PreserveSig] int GetMasterVolume(out float level);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid eventContext);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
     }
 
     private enum EDataFlow { eRender, eCapture, eAll }

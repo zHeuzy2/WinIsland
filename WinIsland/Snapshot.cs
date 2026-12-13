@@ -18,7 +18,8 @@ internal static class Snapshot
         var state = BuildState();
         var renderer = new Renderer(state, new NoopActions());
 
-        void Shot(string name, bool expanded, float morph = -1)
+        double clock = 0;
+        void Shot(string name, bool expanded, float morph = -1, Action? change = null, int after = 0)
         {
             int pw = (int)(Layout.WinW * Scale), ph = (int)(Layout.WinH * Scale);
             using var surface = SKSurface.Create(new SKImageInfo(pw, ph, SKColorType.Bgra8888, SKAlphaType.Premul));
@@ -30,14 +31,18 @@ internal static class Snapshot
             var rect = new SKRect(cx - w / 2, top, cx + w / 2, top + h);
 
             // Let eased values settle (view fade, theme color, toggles).
-            double t = 0;
-            for (int i = 0; i < 90; i++)
+            double t = clock;
+            int frames = change != null ? 60 + after : 90;
+            for (int i = 0; i < frames; i++)
             {
+                if (change != null && i == 60) change();
                 t += 1 / 60.0;
                 surface.Canvas.Clear(new SKColor(46, 52, 64));
                 renderer.Render(surface.Canvas, rect, Scale, e, new List<HitRegion>(), t,
                     new SKSize(cw * Scale, ch * Scale), new SKSize(ew * Scale, eh * Scale));
             }
+
+            clock = t;
 
             // Composite over a wallpaper-ish backdrop so the shadow is visible.
             using var img = surface.Snapshot();
@@ -62,6 +67,29 @@ internal static class Snapshot
 
         state.View = ViewKind.Music;
         var playing = state.Media;
+
+        // Track change caught mid-animation (next track slides in from the right).
+        SKImage art2;
+        using (var surf = SKSurface.Create(new SKImageInfo(300, 300)))
+        {
+            using var p = new SKPaint { IsAntialias = true };
+            p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, 0), new SKPoint(300, 300),
+                new[] { new SKColor(40, 120, 255), new SKColor(20, 30, 90) }, null, SKShaderTileMode.Clamp);
+            surf.Canvas.DrawRect(0, 0, 300, 300, p);
+            art2 = surf.Snapshot();
+        }
+        var next = new MediaSnapshot
+        {
+            HasSession = true, IsPlaying = true, Title = "Blinding Lights", Artist = "The Weeknd",
+            Art = art2, ArtColor = MediaService.ExtractVividColor(art2), ArtKey = "Blinding Lights|The Weeknd",
+            PositionSec = 3, DurationSec = 200, PosTicks = DateTime.UtcNow.Ticks,
+        };
+        playing.ArtKey = playing.Title + "|" + playing.Artist;
+        state.SkipDir = 1; state.SkipTicks = DateTime.UtcNow.Ticks;
+        Shot("transition-expanded", true, change: () => state.Media = next, after: 14);
+        state.Media = playing;
+        Shot("transition-compact", false, change: () => state.Media = next, after: 12);
+        state.Media = playing;
         state.Media = new MediaSnapshot
         {
             HasSession = true, IsPlaying = false, Title = playing.Title, Artist = playing.Artist,

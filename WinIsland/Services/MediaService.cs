@@ -17,6 +17,7 @@ public sealed class MediaService
     private string _lastArtKey = "";
     private SKImage? _lastArt;
     private SKColor? _lastArtColor;
+    private string _artRetriedKey = "";
 
     public MediaService(AppState state, Action notify)
     {
@@ -55,6 +56,7 @@ public sealed class MediaService
                 snap.HasSession = true;
                 snap.Title = props.Title ?? "";
                 snap.Artist = props.Artist ?? "";
+                try { snap.SourceApp = session.SourceAppUserModelId ?? ""; } catch { }
 
                 var pb = session.GetPlaybackInfo();
                 snap.IsPlaying = pb.PlaybackStatus ==
@@ -86,6 +88,17 @@ public sealed class MediaService
                 else
                 {
                     var art = await LoadArtAsync(props);
+                    // Players often publish the new title a beat before the new
+                    // thumbnail. Retry briefly so title and artwork change together
+                    // (the UI animates both at once).
+                    for (int attempt = 0; art == null && attempt < 4 && _artRetriedKey != snap.ArtKey; attempt++)
+                    {
+                        await Task.Delay(120);
+                        props = await session.TryGetMediaPropertiesAsync();
+                        if ((props.Title ?? "") + "|" + (props.Artist ?? "") != snap.ArtKey) break;
+                        art = await LoadArtAsync(props);
+                    }
+                    _artRetriedKey = snap.ArtKey; // retry once per track, not every poll
                     if (art != null)
                     {
                         // New artwork is ready: swap and cache it.

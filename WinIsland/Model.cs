@@ -13,6 +13,9 @@ public sealed class MediaSnapshot
     public SKImage? Art;
     public string ArtKey = "";
 
+    /// <summary>AppUserModelId of the app that owns the media session (e.g. "Spotify.exe", "Chrome").</summary>
+    public string SourceApp = "";
+
     /// <summary>Dominant vivid color extracted from the album art (null for grayscale/no art).</summary>
     public SKColor? ArtColor;
 
@@ -109,8 +112,16 @@ public sealed class AppState
     public bool PointerDown;
 
     // System output volume (0..1, -1 = unknown), polled by SystemHudService.
+    // When the media app's own audio session is found, these reflect that app
+    // only (VolumeIsApp = true); otherwise they mirror the master volume.
     public volatile float Volume = -1f;
     public volatile bool Muted;
+    public volatile bool VolumeIsApp;
+
+    // Direction of the last manual skip (+1 next, -1 previous), used to slide the
+    // artwork the right way when the track changes.
+    public volatile int SkipDir = 1;
+    public long SkipTicks;
 
     // Transient toast chip shown over the expanded panel (pin mode, "copied", …).
     // ToastExpiryTicks == 0 means no toast.

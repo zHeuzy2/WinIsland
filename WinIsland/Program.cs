@@ -716,7 +716,16 @@ internal sealed class IslandApp : IIslandActions
     }
 
     // ---- IIslandActions ----
-    public void MediaControl(string action) { _media.Control(action); _needsRender = true; }
+    public void MediaControl(string action)
+    {
+        if (action is "next" or "previous")
+        {
+            _state.SkipDir = action == "next" ? 1 : -1;
+            _state.SkipTicks = DateTime.UtcNow.Ticks;
+        }
+        _media.Control(action);
+        _needsRender = true;
+    }
 
     public void MediaSeekPreview(float fraction)
     {
