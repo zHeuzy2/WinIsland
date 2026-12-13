@@ -12,6 +12,49 @@ internal static class Snapshot
 {
     private const float Scale = 1.5f;
 
+    /// <summary>Times the renderer: `WinIsland.exe --bench` prints average ms per frame.</summary>
+    public static void Bench()
+    {
+        var state = BuildState();
+        var renderer = new Renderer(state, new NoopActions());
+        int pw = (int)(Layout.WinW * Scale), ph = (int)(Layout.WinH * Scale);
+        using var surface = SKSurface.Create(new SKImageInfo(pw, ph, SKColorType.Bgra8888, SKAlphaType.Premul));
+        double clock = 0;
+
+        void Run(string name, Func<int, float> expandedAt)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            const int frames = 240;
+            for (int i = 0; i < frames; i++)
+            {
+                clock += 1 / 60.0;
+                float e = expandedAt(i);
+                var (cw, ch) = Layout.Compact(state);
+                var (ew, eh) = Layout.Expanded(state);
+                float w = (cw + (ew - cw) * e) * Scale, h = (ch + (eh - ch) * e) * Scale;
+                float cx = pw / 2f, top = Layout.Top(state) * Scale;
+                renderer.Render(surface.Canvas, new SKRect(cx - w / 2, top, cx + w / 2, top + h), Scale, e,
+                    new List<HitRegion>(), clock, new SKSize(cw * Scale, ch * Scale), new SKSize(ew * Scale, eh * Scale));
+                surface.Canvas.Flush();
+            }
+            Console.WriteLine($"{name,-22} {sw.Elapsed.TotalMilliseconds / frames,6:0.00} ms/frame");
+        }
+
+        state.View = ViewKind.Music;
+        Run("compact (music)", _ => 0f);
+        Run("expanded (music)", _ => 1f);
+        Run("morph (music)", i => (i % 60) / 59f);
+        state.View = ViewKind.Settings;
+        Run("expanded (settings)", _ => 1f);
+        state.View = ViewKind.Monitor;
+        Run("expanded (monitor)", _ => 1f);
+
+        // Raw cost of clearing the whole window surface.
+        var swc = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; i < 240; i++) { surface.Canvas.Clear(SKColors.Transparent); surface.Canvas.Flush(); }
+        Console.WriteLine($"{"clear only",-22} {swc.Elapsed.TotalMilliseconds / 240,6:0.00} ms/frame");
+    }
+
     public static void Run(string outDir)
     {
         Directory.CreateDirectory(outDir);

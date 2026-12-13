@@ -187,7 +187,11 @@ public sealed class Renderer
         float shoulder = attached ? (11 + 9 * e) * S * (1 + 1.4f * goo) : 0;
 
         using var shape = BuildShape(rect, radius, shoulder, attached);
-        DrawBody(rect, shape, radius, e, attached);
+        float ea = Clamp01((e - 0.3f) / 0.6f);
+        var media0 = _state.Media;
+        bool hasArt = media0.HasSession && !string.IsNullOrEmpty(media0.Title) && media0.Art != null;
+        float backdropOn = Anim("music.backdrop", _state.View == ViewKind.Music && hasArt ? 1 : 0, 8);
+        DrawBodyCached(rect, shape, radius, e, attached, ea, backdropOn, shoulder);
 
         canvas.Save();
         canvas.ClipPath(shape, SKClipOperation.Intersect, true);
@@ -200,7 +204,7 @@ public sealed class Renderer
                 rect.MidX + compactSize.Width / 2f, rect.Top + compactSize.Height);
             float s = Math.Clamp(rect.Width / compactSize.Width, 0.6f, 1.7f);
             _interactive = false;
-            BeginLayer(ca, e * 7 * S);
+            BeginLayer(ca, e * 6 * S, rect);
             canvas.Translate(rect.MidX, rect.Top);
             canvas.Scale(s);
             canvas.Translate(-rect.MidX, -rect.Top);
@@ -211,7 +215,6 @@ public sealed class Renderer
         }
 
         // ---- expanded contents: laid out at final size, scaled into the body ----
-        float ea = Clamp01((e - 0.3f) / 0.6f);
         if (ea > 0.01f)
         {
             float navH = Layout.NavH * S;
@@ -225,12 +228,10 @@ public sealed class Renderer
             float vf = EaseOut(Clamp01((float)((timeSec - _viewChangedAt) / 0.24)));
             if (vf < 1f) _animating = true;
 
-            // Apple-Music-style blurred artwork behind the whole panel.
-            DrawMusicBackdrop(rect, ea);
-
+            var bodyClip = new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom - navH);
             canvas.Save();
-            canvas.ClipRect(new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom - navH));
-            BeginLayer(ea * (0.25f + 0.75f * vf), (1 - ea) * 9 * S);
+            canvas.ClipRect(bodyClip);
+            BeginLayer(ea * (0.25f + 0.75f * vf), (1 - ea) * 7 * S, bodyClip);
             canvas.Translate(rect.MidX, rect.Top + (1 - vf) * 8 * S);
             canvas.Scale(s);
             canvas.Translate(-rect.MidX, -rect.Top);
@@ -240,7 +241,7 @@ public sealed class Renderer
 
             // The tab bar tracks the live pill bottom, so it never gets clipped
             // while the panel resizes between tabs.
-            BeginLayer(ea, 0);
+            BeginLayer(ea, 0, new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
             DrawNav(new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
             canvas.Restore();
         }
@@ -290,6 +291,62 @@ public sealed class Renderer
 
     private SKRect _lastRect;
 
+    // ---- cached soft shadows ----
+    private readonly Dictionary<string, SKImage> _shadowCache = new();
+
+    /// <summary>
+    /// Draws a blurred silhouette of a path. The blur is rendered once at
+    /// quarter resolution and reused while the shape's size stays the same;
+    /// full-resolution Gaussian blurs of the whole panel were the main
+    /// per-frame cost.
+    /// </summary>
+    private void SoftShadow(SKPath path, SKColor color, float sigma, float dy, string tag)
+    {
+        if (color.Alpha == 0) return;
+        const float k = 0.25f;
+        var b = path.Bounds;
+        float pad = sigma * 2.6f;
+        var src = new SKRect(b.Left - pad, b.Top - pad, b.Right + pad, b.Bottom + pad);
+        string key = $"{tag}:{(int)(b.Width / 2)}:{(int)(b.Height / 2)}:{(int)sigma}:{(uint)color}";
+
+        if (!_shadowCache.TryGetValue(key, out var img))
+        {
+            int w = Math.Max(1, (int)Math.Ceiling(src.Width * k)), h = Math.Max(1, (int)Math.Ceiling(src.Height * k));
+            using var surf = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul));
+            if (surf == null) return;
+            surf.Canvas.Scale(k);
+            surf.Canvas.Translate(-src.Left, -src.Top);
+            using var p = new SKPaint
+            {
+                IsAntialias = true, Color = color,
+                MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, sigma), // scaled by the CTM
+            };
+            surf.Canvas.DrawPath(path, p);
+            img = surf.Snapshot();
+            if (_shadowCache.Count > 32)
+            {
+                foreach (var v in _shadowCache.Values) v.Dispose();
+                _shadowCache.Clear();
+            }
+            _shadowCache[key] = img;
+        }
+
+        var dst = src;
+        dst.Offset(0, dy);
+        using var dp = new SKPaint { FilterQuality = SKFilterQuality.Low };
+        _c.DrawImage(img, dst, dp);
+    }
+
+    /// <summary>Attached mode: solid black melting down from the screen edge.</summary>
+    private void DrawBezelFade(SKRect rect, float shoulder)
+    {
+        float h = Math.Max(shoulder, 14 * S) + 10 * S;
+        using var p = new SKPaint();
+        p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, rect.Top), new SKPoint(0, rect.Top + h),
+            new[] { SKColors.Black, SKColors.Black.WithAlpha(0) }, new[] { 0.35f, 1f }, SKShaderTileMode.Clamp);
+        _c.DrawRect(new SKRect(rect.Left - shoulder * 2, rect.Top, rect.Right + shoulder * 2, rect.Top + h), p);
+    }
+
     /// <summary>
     /// The island outline. Floating: a rounded pill. Attached: flush with the
     /// top edge, rounded bottom corners, and concave "shoulders" that melt into
@@ -327,39 +384,28 @@ public sealed class Renderer
     private void DrawBody(SKRect rect, SKPath shape, float radius, float e, bool attached)
     {
         // Compact: pure black, tight shadow, no glow (Dynamic Island look).
-        // Expanded: softer depth plus the album-art ambience.
-        using (var shadow = new SKPaint
-        {
-            IsAntialias = true,
-            Color = new SKColor(0, 0, 0, (byte)(95 + 55 * e)),
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (5 + 13 * e) * S),
-        })
-        {
-            _c.Save();
-            _c.Translate(0, (3 + 4 * e) * S);
-            _c.DrawPath(shape, shadow);
-            _c.Restore();
-        }
+        // Expanded: softer depth plus the album-art ambience. Both blurs are
+        // rendered at quarter resolution and cached (see SoftShadow).
+        SoftShadow(shape, new SKColor(0, 0, 0, (byte)(95 + 55 * e)), (5 + 13 * e) * S, (3 + 4 * e) * S,
+            $"body:{attached}:{(int)(radius / 2)}");
 
         float glow = _glow * e;
         if (glow > 0.01f)
         {
-            using var g = new SKPaint
-            {
-                IsAntialias = true,
-                Color = _theme.WithAlpha((byte)(70 * glow)),
-                MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 22 * S),
-            };
             var gr = new SKRect(rect.Left + 14 * S, rect.Top + 10 * S, rect.Right - 14 * S, rect.Bottom + 10 * S);
-            _c.DrawRoundRect(gr, radius, radius, g);
+            using var gp = new SKPath();
+            gp.AddRoundRect(gr, radius, radius);
+            SoftShadow(gp, _theme.WithAlpha((byte)(70 * glow)), 22 * S, 0, "glow");
         }
 
         using (var body = new SKPaint { IsAntialias = true })
         {
+            // Attached stays pure black up top so it matches the monitor bezel.
+            var top = attached ? SKColors.Black : Lerp(SKColors.Black, new SKColor(16, 16, 19), e);
+            var bottom = attached ? Lerp(SKColors.Black, new SKColor(8, 8, 10), e) : Lerp(SKColors.Black, new SKColor(4, 4, 6), e);
             body.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
-                new[] { Lerp(SKColors.Black, new SKColor(16, 16, 19), e), Lerp(SKColors.Black, new SKColor(4, 4, 6), e) },
-                new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+                new[] { top, bottom }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
             _c.DrawPath(shape, body);
         }
 
@@ -383,9 +429,9 @@ public sealed class Renderer
             rim.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
                 attached
-                    ? new[] { White(0f), White(0.06f) }
-                    : new[] { White(0.07f + 0.09f * e), White(0.04f + 0.01f * e) },
-                new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+                    ? new[] { White(0f), White(0f), White(0.05f) }
+                    : new[] { White(0.07f + 0.09f * e), White(0.055f + 0.05f * e), White(0.04f + 0.01f * e) },
+                new[] { 0f, 0.45f, 1f }, SKShaderTileMode.Clamp);
             if (attached)
             {
                 _c.Save();
@@ -399,6 +445,66 @@ public sealed class Renderer
                 _c.DrawRoundRect(inset, radius - 0.5f * S, radius - 0.5f * S, rim);
             }
         }
+    }
+
+    // ---- whole-body cache ----
+    private SKImage? _bodyImage;
+    private string _bodyKey = "", _pendingBodyKey = "";
+
+    /// <summary>
+    /// Draws the island body. When the shape and its colors haven't changed
+    /// since the previous frame, the fully composed body (shadow, glow, fill,
+    /// tint, rim) is reused as one 1:1 image, which costs a fraction of
+    /// re-blending the large blurred layers every frame. While the island is
+    /// moving it is drawn directly.
+    /// </summary>
+    private void DrawBodyCached(SKRect rect, SKPath shape, float radius, float e, bool attached,
+        float ea, float backdropOn, float shoulder)
+    {
+        var dev = _c.DeviceClipBounds;
+        float artT = ArtT;
+        int artId = _curArt is { } ca ? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(ca) : 0;
+        string key = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"{rect.Left:0.0},{rect.Top:0.0},{rect.Width:0.0},{rect.Height:0.0},{radius:0.0},{shape.Bounds.Width:0.0},{e:0.000},{_glow:0.00},{(uint)_theme},{attached},{dev.Width}x{dev.Height},{ea:0.000},{backdropOn:0.000},{artId},{artT:0.000}");
+
+        void Paint()
+        {
+            DrawBody(rect, shape, radius, e, attached);
+            // Everything behind the content, inside the island outline.
+            _c.Save();
+            _c.ClipPath(shape, SKClipOperation.Intersect, true);
+            if (ea > 0.01f) DrawMusicBackdrop(rect, ea, backdropOn);
+            if (attached) DrawBezelFade(rect, shoulder);
+            _c.Restore();
+        }
+
+        if (key == _bodyKey && _bodyImage != null)
+        {
+            _c.DrawImage(_bodyImage, 0, 0);
+            return;
+        }
+
+        if (key == _pendingBodyKey && dev.Width > 0 && dev.Height > 0)
+        {
+            // Stable for two frames: bake it.
+            using var surf = SKSurface.Create(new SKImageInfo(dev.Width, dev.Height, SKColorType.Bgra8888, SKAlphaType.Premul));
+            if (surf != null)
+            {
+                var saved = _c;
+                _c = surf.Canvas;
+                _c.Clear(SKColors.Transparent);
+                Paint();
+                _c = saved;
+                _bodyImage?.Dispose();
+                _bodyImage = surf.Snapshot();
+                _bodyKey = key;
+                _c.DrawImage(_bodyImage, 0, 0);
+                return;
+            }
+        }
+
+        _pendingBodyKey = key;
+        Paint();
     }
 
     // =====================================================================
@@ -821,13 +927,11 @@ public sealed class Renderer
         var ar = new SKRect(b.Left + pad, b.Top + pad, b.Left + pad + artSize, b.Top + pad + artSize);
         float artR = 12 * S;
 
-        using (var sh = new SKPaint
+        using (var shp = new SKPath())
         {
-            IsAntialias = true,
-            Color = new SKColor(0, 0, 0, 130),
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 12 * S),
-        })
-            _c.DrawRoundRect(new SKRect(ar.Left + 6 * S, ar.Top + 10 * S, ar.Right - 6 * S, ar.Bottom + 8 * S), artR, artR, sh);
+            shp.AddRoundRect(new SKRect(ar.Left + 6 * S, ar.Top + 10 * S, ar.Right - 6 * S, ar.Bottom + 8 * S), artR, artR);
+            SoftShadow(shp, new SKColor(0, 0, 0, 130), 12 * S, 0, "art");
+        }
 
         // Artwork shrinks a little while paused, like Apple Music.
         float playing = Anim("music.playing", has && media.IsPlaying ? 1 : 0, 9);
@@ -1044,11 +1148,9 @@ public sealed class Renderer
     }
 
     /// <summary>Paints the blurred artwork behind the whole panel while on the Music tab.</summary>
-    private void DrawMusicBackdrop(SKRect rect, float alpha)
+    private void DrawMusicBackdrop(SKRect rect, float alpha, float on)
     {
         var media = _state.Media;
-        bool has = media.HasSession && !string.IsNullOrEmpty(media.Title) && media.Art != null;
-        float on = Anim("music.backdrop", _state.View == ViewKind.Music && has ? 1 : 0, 8);
         float a = on * alpha;
         if (a < 0.01f || media.Art == null) return;
         var img = Backdrop(media.Art);
@@ -1063,11 +1165,13 @@ public sealed class Renderer
         float t = EaseInOut(ArtT);
         if (t < 1 && _prevArt != null && Backdrop(_prevArt) is { } prev)
         {
-            using var pp = new SKPaint { FilterQuality = SKFilterQuality.High, Color = SKColors.White.WithAlpha((byte)(255 * a)) };
+            using var pp = new SKPaint { FilterQuality = SKFilterQuality.Low, Color = SKColors.White.WithAlpha((byte)(255 * a)) };
             _c.DrawImage(prev, FitCover(prev.Width, prev.Height, dst), pp);
             a *= t;
         }
-        using (var p = new SKPaint { FilterQuality = SKFilterQuality.High, Color = SKColors.White.WithAlpha((byte)(255 * a)) })
+        // Bilinear is indistinguishable from bicubic on an already-blurred image
+        // and far cheaper at this upscale factor.
+        using (var p = new SKPaint { FilterQuality = SKFilterQuality.Low, Color = SKColors.White.WithAlpha((byte)(255 * a)) })
             _c.DrawImage(img, FitCover(img.Width, img.Height, dst), p);
         a = on * alpha;
 
@@ -2140,42 +2244,54 @@ public sealed class Renderer
     private readonly Stack<SKPaint?> _layerPaints = new();
 
     /// <summary>Saves the canvas, optionally into a faded/blurred layer. Pair with _c.Restore().</summary>
-    private void BeginLayer(float alpha, float blur)
+    private void BeginLayer(float alpha, float blur, SKRect? bounds = null)
     {
         if (alpha >= 0.999f && blur < 0.3f)
         {
             _c.Save();
             return;
         }
-        var p = new SKPaint { Color = SKColors.White.WithAlpha((byte)(Clamp01(alpha) * 255)) };
+        using var p = new SKPaint { Color = SKColors.White.WithAlpha((byte)(Clamp01(alpha) * 255)) };
         if (blur >= 0.3f) p.ImageFilter = SKImageFilter.CreateBlur(blur, blur);
-        _c.SaveLayer(p);
-        p.Dispose(); // Skia copies the paint state at SaveLayer time
+        // Bounding the layer keeps offscreen work (and the blur) to the island,
+        // not the whole transparent window. Skia copies the paint at SaveLayer.
+        if (bounds is { } b) _c.SaveLayer(SKRect.Inflate(b, 2 * S, 2 * S), p);
+        else _c.SaveLayer(p);
     }
 
     // =====================================================================
     // Drawing primitives
     // =====================================================================
 
+    // Reused paints for text (allocating a paint per draw call adds up fast).
+    private readonly SKPaint _tp = new() { IsAntialias = true, SubpixelText = true, LcdRenderText = false };
+    private readonly SKPaint _mp = new();
+    private readonly Dictionary<(string, SKTypeface, float), float> _measureCache = new();
+    private readonly Dictionary<(string, SKTypeface, float, int), string> _truncCache = new();
+
     private void Text(string s, float x, float y, SKTypeface tf, float size, SKColor color,
         SKTextAlign align = SKTextAlign.Left)
     {
-        using var p = new SKPaint
-        {
-            IsAntialias = true, Color = color, Typeface = tf, TextSize = size,
-            TextAlign = align, SubpixelText = true, LcdRenderText = false,
-        };
-        _c.DrawText(s, x, y, p);
+        if (color.Alpha == 0 || string.IsNullOrEmpty(s)) return;
+        _tp.Color = color;
+        _tp.Typeface = tf;
+        _tp.TextSize = size;
+        _tp.TextAlign = align;
+        _c.DrawText(s, x, y, _tp);
     }
 
     /// <summary>Draws an icon-font glyph centered on (cx, cy).</summary>
     private void Icon(string glyph, float cx, float cy, float size, SKColor color)
     {
-        using var p = new SKPaint { IsAntialias = true, Color = color, Typeface = _icons, TextSize = size, TextAlign = SKTextAlign.Center };
+        if (color.Alpha == 0) return;
+        _tp.Color = color;
+        _tp.Typeface = _icons;
+        _tp.TextSize = size;
+        _tp.TextAlign = SKTextAlign.Center;
         var bounds = new SKRect();
-        p.MeasureText(glyph, ref bounds);
+        _tp.MeasureText(glyph, ref bounds);
         float y = bounds.Height > 0 ? cy - bounds.MidY : cy + size * 0.36f;
-        _c.DrawText(glyph, cx, y, p);
+        _c.DrawText(glyph, cx, y, _tp);
     }
 
     /// <summary>Baseline that vertically centers text of the given (logical) size on cy.</summary>
@@ -2184,8 +2300,14 @@ public sealed class Renderer
 
     private float Measure(string s, SKTypeface tf, float size)
     {
-        using var p = new SKPaint { Typeface = tf, TextSize = size };
-        return p.MeasureText(s);
+        var key = (s, tf, size);
+        if (_measureCache.TryGetValue(key, out float w)) return w;
+        _mp.Typeface = tf;
+        _mp.TextSize = size;
+        w = _mp.MeasureText(s);
+        if (_measureCache.Count > 4000) _measureCache.Clear();
+        _measureCache[key] = w;
+        return w;
     }
 
     private void RoundRect(SKRect r, float radius, SKColor color)
@@ -2212,7 +2334,7 @@ public sealed class Renderer
         _c.Save();
         _c.ClipRoundRect(new SKRoundRect(dst, radius, radius), SKClipOperation.Intersect, true);
         var src = FitCover(img.Width, img.Height, dst);
-        using var paint = new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.High };
+        using var paint = new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.Medium };
         _c.DrawImage(img, src, paint);
         _c.Restore();
     }
@@ -2229,6 +2351,8 @@ public sealed class Renderer
     {
         if (maxWidth <= 0) return "";
         if (Measure(s, tf, size) <= maxWidth) return s;
+        var key = (s, tf, size, (int)maxWidth);
+        if (_truncCache.TryGetValue(key, out var cached)) return cached;
         const string ell = "…";
         // Binary search the longest prefix that fits.
         int lo = 0, hi = s.Length;
@@ -2237,7 +2361,10 @@ public sealed class Renderer
             int mid = (lo + hi + 1) / 2;
             if (Measure(s[..mid] + ell, tf, size) <= maxWidth) lo = mid; else hi = mid - 1;
         }
-        return lo == 0 ? ell : s[..lo].TrimEnd() + ell;
+        string result = lo == 0 ? ell : s[..lo].TrimEnd() + ell;
+        if (_truncCache.Count > 1000) _truncCache.Clear();
+        _truncCache[key] = result;
+        return result;
     }
 
     private List<string> Wrap(string text, SKTypeface tf, float size, float maxW)

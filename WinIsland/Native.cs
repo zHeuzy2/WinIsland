@@ -426,6 +426,14 @@ internal static class Native
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
+    // ---- frame pacing ----
+    /// <summary>Blocks until the next DWM composition (vsync). Returns S_OK (0) on success.</summary>
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    [DllImport("winmm.dll")]
+    public static extern uint timeBeginPeriod(uint uPeriod);
+
     // ---- comdlg32 (native color picker) ----
     [StructLayout(LayoutKind.Sequential)]
     public struct CHOOSECOLOR

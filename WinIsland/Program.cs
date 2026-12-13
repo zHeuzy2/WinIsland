@@ -13,6 +13,11 @@ internal static class Program
     {
         // Dev aid: `WinIsland.exe --snapshot <dir>` renders every view to PNGs
         // offscreen (no window) so design changes can be reviewed quickly.
+        if (args.Length >= 1 && args[0] == "--bench")
+        {
+            Snapshot.Bench();
+            return;
+        }
         if (args.Length >= 2 && args[0] == "--snapshot")
         {
             Snapshot.Run(args[1]);
@@ -105,6 +110,7 @@ internal sealed class IslandApp : IIslandActions
     public void Run()
     {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        timeBeginPeriod(1); // 1 ms timer resolution for the fallback frame pacing
 
         _state.Settings = AppSettings.Load();
         Loc.Lang = _state.Settings.Language;
@@ -475,8 +481,27 @@ internal sealed class IslandApp : IIslandActions
                 Render(now);
             }
 
-            if (live) Thread.Sleep(16);
+            // Pace animation frames to the display's refresh: DwmFlush returns at
+            // the next composition, so frames land exactly on vsync (60 Hz, or
+            // whatever the monitor runs at). Sleep(16) used to round up to ~31 ms
+            // on the default 15.6 ms timer, halving the frame rate.
+            if (live)
+            {
+                if (DwmFlush() != 0) PreciseWait(sw, now, 1.0 / 60.0);
+            }
             else MsgWaitForMultipleObjects(0, IntPtr.Zero, false, INFINITE, QS_ALLINPUT);
+        }
+    }
+
+    /// <summary>Fallback pacing when DWM is unavailable: wait until the frame deadline.</summary>
+    private static void PreciseWait(Stopwatch sw, double frameStart, double frameSec)
+    {
+        double deadline = frameStart + frameSec;
+        while (true)
+        {
+            double left = deadline - sw.Elapsed.TotalSeconds;
+            if (left <= 0) return;
+            if (left > 0.002) Thread.Sleep(1); else Thread.SpinWait(50);
         }
     }
 
