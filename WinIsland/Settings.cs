@@ -37,6 +37,9 @@ public sealed class TaskItem
 /// <summary>Where the island anchors horizontally on the primary screen.</summary>
 public enum IslandSide { Left, Center, Right }
 
+/// <summary>Attached hangs from the top screen edge like a notch; Floating is a free pill.</summary>
+public enum IslandStyle { Attached, Floating }
+
 /// <summary>
 /// User-tweakable settings, persisted as JSON under %AppData%\WinIsland. Loading
 /// and saving never throw: failures fall back to defaults so the app always runs.
@@ -44,6 +47,7 @@ public enum IslandSide { Left, Center, Right }
 public sealed class AppSettings
 {
     public IslandSide Position { get; set; } = IslandSide.Center;
+    public IslandStyle Style { get; set; } = IslandStyle.Attached;
     public AppLanguage Language { get; set; } = AppLanguage.Portuguese;
     public ExpandMode ExpandMode { get; set; } = ExpandMode.Click;
     public bool StartWithWindows { get; set; } = false;
@@ -241,6 +245,9 @@ public static class Loc
         ["preset.Longa"] = "Longa",
         ["camera.starting"] = "Iniciando câmera…",
         ["settings.position"] = "Posição na tela",
+        ["settings.style"] = "Estilo",
+        ["style.Attached"] = "Colado",
+        ["style.Floating"] = "Flutuante",
         ["settings.language"] = "Idioma",
         ["settings.accent"] = "Cor de destaque",
         ["settings.tabs"] = "Abas visíveis",
@@ -360,6 +367,9 @@ public static class Loc
         ["preset.Longa"] = "Long",
         ["camera.starting"] = "Starting camera…",
         ["settings.position"] = "Screen position",
+        ["settings.style"] = "Style",
+        ["style.Attached"] = "Attached",
+        ["style.Floating"] = "Floating",
         ["settings.language"] = "Language",
         ["settings.accent"] = "Accent color",
         ["settings.tabs"] = "Visible tabs",

@@ -27,7 +27,7 @@ internal static class Snapshot
             var (ew, eh) = Layout.Expanded(state);
             float e = morph >= 0 ? morph : (expanded ? 1f : 0f);
             float w = (cw + (ew - cw) * e) * Scale, h = (ch + (eh - ch) * e) * Scale;
-            float cx = pw / 2f, top = Layout.TopMargin * Scale;
+            float cx = pw / 2f, top = Layout.Top(state) * Scale;
             var rect = new SKRect(cx - w / 2, top, cx + w / 2, top + h);
 
             // Let eased values settle (view fade, theme color, toggles).
@@ -215,6 +215,7 @@ internal static class Snapshot
         public void TimerReset() { }
         public void TimerSelectPreset(int index) { }
         public void SetPosition(IslandSide side) { }
+        public void SetStyle(IslandStyle style) { }
         public void SetLanguage(AppLanguage lang) { }
         public void SetAccent(int argb) { }
         public void ToggleTab(ViewKind view) { }

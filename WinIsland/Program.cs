@@ -347,7 +347,8 @@ internal sealed class IslandApp : IIslandActions
 
         int screenW = GetSystemMetrics(SM_CXSCREEN);
         _winX = ComputeWinX(screenW);
-        _winY = (int)(4 * _scale);
+        _winY = Layout.Attached(_state) ? 0 : (int)(4 * _scale);
+        ApplySpringFeel();
 
         _surface?.Dispose();
         if (_memDC != IntPtr.Zero) { DeleteDC(_memDC); _memDC = IntPtr.Zero; }
@@ -386,12 +387,13 @@ internal sealed class IslandApp : IIslandActions
         }
 
         var (cw, ch) = Layout.Compact(_state);
-        // In click mode, swell slightly under the cursor to invite the click.
+        // In click mode, swell slightly under the cursor to invite the click
+        // (attached: it "drips" down a little from the screen edge).
         if (_state.Hovered && _state.Settings.ExpandMode == ExpandMode.Click
             && _state.GetActiveAlert() == null)
         {
-            cw += 10;
-            ch += 3;
+            cw += Layout.Attached(_state) ? 14 : 10;
+            ch += Layout.Attached(_state) ? 5 : 3;
         }
         return (cw * _scale, ch * _scale);
     }
@@ -685,7 +687,7 @@ internal sealed class IslandApp : IIslandActions
         float w = (float)_sw.Value;
         float h = (float)_sh.Value;
         float cx = _pw / 2f;
-        float top = TopMargin * _scale;
+        float top = Layout.Top(_state) * _scale;
         var rect = new SKRect(cx - w / 2f, top, cx + w / 2f, top + h);
 
         _pillL = rect.Left; _pillT = rect.Top; _pillR = rect.Right; _pillB = rect.Bottom;
@@ -776,6 +778,35 @@ internal sealed class IslandApp : IIslandActions
         _state.Settings.Save();
         _winX = ComputeWinX(GetSystemMetrics(SM_CXSCREEN));
         _needsRender = true;
+    }
+
+    public void SetStyle(IslandStyle style)
+    {
+        _state.Settings.Style = style;
+        _state.Settings.Save();
+        _winY = Layout.Attached(_state) ? 0 : (int)(4 * _scale);
+        ApplySpringFeel();
+        _needsRender = true;
+    }
+
+    /// <summary>
+    /// Attached mode gets livelier springs (a little overshoot, like the island
+    /// is elastic and stuck to the edge); floating keeps the calmer original feel.
+    /// </summary>
+    private void ApplySpringFeel()
+    {
+        if (Layout.Attached(_state))
+        {
+            _sw.Stiffness = 250; _sw.Damping = 19;
+            _sh.Stiffness = 250; _sh.Damping = 18;
+            _sExp.Stiffness = 220; _sExp.Damping = 23;
+        }
+        else
+        {
+            _sw.Stiffness = 220; _sw.Damping = 24;
+            _sh.Stiffness = 220; _sh.Damping = 24;
+            _sExp.Stiffness = 200; _sExp.Damping = 26;
+        }
     }
 
     public void SetLanguage(AppLanguage lang)

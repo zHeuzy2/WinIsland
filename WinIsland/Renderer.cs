@@ -30,6 +30,7 @@ public interface IIslandActions
     void TimerReset();
     void TimerSelectPreset(int index);
     void SetPosition(IslandSide side);
+    void SetStyle(IslandStyle style);
     void SetLanguage(AppLanguage lang);
     void SetAccent(int argb);
     void ToggleTab(ViewKind view);
@@ -170,11 +171,26 @@ public sealed class Renderer
         }
 
         float e = Clamp01(expandedness);
-        float radius = Math.Min(rect.Height / 2f, (20 + 14 * e) * S);
-        DrawBody(rect, radius, e);
+        bool attached = Layout.Attached(_state);
+        float radius = attached
+            ? Math.Min(rect.Height * 0.5f, (13 + 19 * e) * S)
+            : Math.Min(rect.Height / 2f, (20 + 14 * e) * S);
+
+        // "Sticky" shoulders: the curves joining the island to the screen edge
+        // stretch while it's resizing, like a drop of liquid pulling away from
+        // the top, then settle back.
+        float speed = 0;
+        if (_lastRect.Width > 0)
+            speed = (Math.Abs(rect.Width - _lastRect.Width) + 1.6f * Math.Abs(rect.Height - _lastRect.Height)) / _dt / S;
+        _lastRect = rect;
+        float goo = Anim("goo", Clamp01(speed / 1100f), speed > 1 ? 14 : 6);
+        float shoulder = attached ? (11 + 6 * e) * S * (1 + 1.4f * goo) : 0;
+
+        using var shape = BuildShape(rect, radius, shoulder, attached);
+        DrawBody(rect, shape, radius, e, attached);
 
         canvas.Save();
-        canvas.ClipRoundRect(new SKRoundRect(rect, radius, radius), SKClipOperation.Intersect, true);
+        canvas.ClipPath(shape, SKClipOperation.Intersect, true);
 
         // ---- compact contents: grow, blur and fade away as the pill opens ----
         float ca = Clamp01(1f - e * 2.4f);
@@ -272,7 +288,43 @@ public sealed class Renderer
         _glow = Anim("theme.glow", glow, 3);
     }
 
-    private void DrawBody(SKRect rect, float radius, float e)
+    private SKRect _lastRect;
+
+    /// <summary>
+    /// The island outline. Floating: a rounded pill. Attached: flush with the
+    /// top edge, rounded bottom corners, and concave "shoulders" that melt into
+    /// the screen edge like a notch.
+    /// </summary>
+    private static SKPath BuildShape(SKRect r, float radius, float shoulder, bool attached)
+    {
+        var p = new SKPath();
+        if (!attached)
+        {
+            p.AddRoundRect(r, radius, radius);
+            return p;
+        }
+
+        const float k = 0.5523f; // cubic approximation of a quarter circle
+        float L = r.Left, R = r.Right, T = r.Top, B = r.Bottom;
+        float rr = Math.Min(radius, Math.Max(0, r.Height - 2));
+        float s = Math.Max(0, Math.Min(shoulder, r.Height - rr));
+        float sx = s * 1.7f; // wider than tall: a gentle slope melting into the edge
+
+        p.MoveTo(L - sx, T - 2);
+        p.LineTo(L - sx, T);
+        p.CubicTo(L - sx + k * sx, T, L, T + s - k * s, L, T + s);
+        p.LineTo(L, B - rr);
+        p.CubicTo(L, B - rr + k * rr, L + rr - k * rr, B, L + rr, B);
+        p.LineTo(R - rr, B);
+        p.CubicTo(R - rr + k * rr, B, R, B - rr + k * rr, R, B - rr);
+        p.LineTo(R, T + s);
+        p.CubicTo(R, T + s - k * s, R + sx - k * sx, T, R + sx, T);
+        p.LineTo(R + sx, T - 2);
+        p.Close();
+        return p;
+    }
+
+    private void DrawBody(SKRect rect, SKPath shape, float radius, float e, bool attached)
     {
         // Compact: pure black, tight shadow, no glow (Dynamic Island look).
         // Expanded: softer depth plus the album-art ambience.
@@ -283,8 +335,10 @@ public sealed class Renderer
             MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (5 + 13 * e) * S),
         })
         {
-            var sr = new SKRect(rect.Left + 3 * S, rect.Top + (3 + 3 * e) * S, rect.Right - 3 * S, rect.Bottom + (3 + 5 * e) * S);
-            _c.DrawRoundRect(sr, radius, radius, shadow);
+            _c.Save();
+            _c.Translate(0, (3 + 4 * e) * S);
+            _c.DrawPath(shape, shadow);
+            _c.Restore();
         }
 
         float glow = _glow * e;
@@ -306,13 +360,13 @@ public sealed class Renderer
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
                 new[] { Lerp(SKColors.Black, new SKColor(16, 16, 19), e), Lerp(SKColors.Black, new SKColor(4, 4, 6), e) },
                 new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            _c.DrawRoundRect(rect, radius, radius, body);
+            _c.DrawPath(shape, body);
         }
 
         if (glow > 0.01f)
         {
             _c.Save();
-            _c.ClipRoundRect(new SKRoundRect(rect, radius, radius), SKClipOperation.Intersect, true);
+            _c.ClipPath(shape, SKClipOperation.Intersect, true);
             using var tint = new SKPaint { IsAntialias = true };
             var center = new SKPoint(rect.Left + Math.Min(rect.Width * 0.25f, 90 * S), rect.Top + 20 * S);
             float rad = Math.Max(rect.Width, rect.Height) * 0.95f;
@@ -322,14 +376,28 @@ public sealed class Renderer
             _c.Restore();
         }
 
-        // Hairline rim: barely-there on the compact pill, a bit of top light when open.
+        // Hairline rim: barely-there on the compact pill, a bit of top light when
+        // open. Attached mode skips the edge touching the screen top.
         using (var rim = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1f * S })
         {
             rim.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
-                new[] { White(0.07f + 0.09f * e), White(0.04f + 0.01f * e) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            var inset = SKRect.Inflate(rect, -0.5f * S, -0.5f * S);
-            _c.DrawRoundRect(inset, radius - 0.5f * S, radius - 0.5f * S, rim);
+                attached
+                    ? new[] { White(0f), White(0.06f) }
+                    : new[] { White(0.07f + 0.09f * e), White(0.04f + 0.01f * e) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            if (attached)
+            {
+                _c.Save();
+                _c.ClipRect(new SKRect(rect.Left - 100 * S, rect.Top + 1.5f * S, rect.Right + 100 * S, rect.Bottom + 4 * S));
+                _c.DrawPath(shape, rim);
+                _c.Restore();
+            }
+            else
+            {
+                var inset = SKRect.Inflate(rect, -0.5f * S, -0.5f * S);
+                _c.DrawRoundRect(inset, radius - 0.5f * S, radius - 0.5f * S, rim);
+            }
         }
     }
 
@@ -987,6 +1055,10 @@ public sealed class Renderer
         if (img == null) return;
 
         var dst = SKRect.Inflate(rect, 20 * S, 20 * S);
+        // Keep the artwork inside the body (not the attached-mode shoulders,
+        // which should stay black like the screen edge they melt into).
+        _c.Save();
+        _c.ClipRect(rect);
         // Cross-fade from the previous track's backdrop during the swap.
         float t = EaseInOut(ArtT);
         if (t < 1 && _prevArt != null && Backdrop(_prevArt) is { } prev)
@@ -1005,6 +1077,7 @@ public sealed class Renderer
             new[] { new SKColor(0, 0, 0, (byte)(95 * a)), new SKColor(0, 0, 0, (byte)(175 * a)) },
             new[] { 0f, 1f }, SKShaderTileMode.Clamp);
         _c.DrawRect(rect, shade);
+        _c.Restore();
     }
 
     // =====================================================================
@@ -1600,8 +1673,13 @@ public sealed class Renderer
 
         // ---- Appearance ----
         y = SectionHeader(Loc.T("section.appearance"), y, b);
-        var card = Card(y, rowH * 4, b);
+        var card = Card(y, rowH * 5, b);
         SwatchRow(card, y);
+        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        var styles = new[] { IslandStyle.Attached, IslandStyle.Floating };
+        SegmentRow(card, y, Loc.T("settings.style"),
+            new[] { Loc.T("style.Attached"), Loc.T("style.Floating") },
+            Array.IndexOf(styles, st.Style), i => _act.SetStyle(styles[i]), "seg.style");
         y += rowH; Hline(card.Left + 14 * S, card.Right, y);
         SwitchRow(card, y, Loc.T("settings.artcolor"), st.UseArtColor, () => _act.SetUseArtColor(!st.UseArtColor), "sw.art");
         y += rowH; Hline(card.Left + 14 * S, card.Right, y);

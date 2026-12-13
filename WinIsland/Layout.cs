@@ -8,14 +8,20 @@ namespace WinIsland;
 public static class Layout
 {
     public const float CompactH = 40;
+    public const float CompactHAttached = 36;
     public const float AlertW = 330, AlertH = 62;
     public const float NavH = 48;
-    public const float ExpandedW = 384;
+    public const float ExpandedW = 440;
 
-    // The layered window is larger than the biggest panel so shadows and the
-    // ambient glow have room to fall off.
-    public const float WinW = 580, WinH = 470;
+    // The layered window is larger than the biggest panel so shadows, the
+    // ambient glow and the attached-mode shoulders have room.
+    public const float WinW = 620, WinH = 470;
     public const float TopMargin = 16;
+
+    public static bool Attached(AppState s) => s.Settings.Style == IslandStyle.Attached;
+
+    /// <summary>Distance from the window top to the pill top (0 when attached to the screen edge).</summary>
+    public static float Top(AppState s) => Attached(s) ? 0 : TopMargin;
 
     public static (float w, float h) Expanded(AppState s)
     {
@@ -36,13 +42,14 @@ public static class Layout
 
     public static (float w, float h) Compact(AppState s)
     {
+        float ch = Attached(s) ? CompactHAttached : CompactH;
         if (s.GetActiveAlert() != null) return (AlertW, AlertH);
 
         bool hasMusic = s.Media.HasSession && !string.IsNullOrEmpty(s.Media.Title);
-        if (hasMusic) return (s.TimerRunning ? 290 : 262, CompactH);
-        if (s.TimerRunning) return (164, CompactH);
-        if (UpcomingEvent(s) != null) return (276, CompactH);
-        return (s.Weather.HasData ? 168 : 120, CompactH);
+        if (hasMusic) return (s.TimerRunning ? 290 : 262, ch);
+        if (s.TimerRunning) return (164, ch);
+        if (UpcomingEvent(s) != null) return (276, ch);
+        return (s.Weather.HasData ? 168 : 120, ch);
     }
 
     /// <summary>An event that is ongoing or starts within the next hour (shown on the compact pill).</summary>
