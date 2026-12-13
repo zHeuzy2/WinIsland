@@ -1,0 +1,139 @@
+name: Release
+
+# Publishing a version is one command:
+#   git tag v1.2.3 && git push origin v1.2.3
+# This builds a self-contained app, the installer and a portable zip, writes the
+# changelog from the commits since the previous tag, and publishes a GitHub
+# Release. Installed copies of WinIsland pick it up through the in-app updater
+# (it reads /releases/latest and installs the *-Setup.exe asset).
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v1.2.3"
+        required: true
+
+permissions:
+  contents: write # create the release and upload assets
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0 # full history + tags for the changelog
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Tag '$tag' is not vX.Y.Z" }
+          "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+
+      - name: Publish (self-contained, ReadyToRun)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          dotnet publish WinIsland/WinIsland.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=false -p:PublishTrimmed=false `
+            -p:PublishReadyToRun=true `
+            -p:Version=$v -p:AssemblyVersion=$v -p:FileVersion=$v -p:InformationalVersion=$v `
+            -o publish/WinIsland
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "publish/WinIsland/*" `
+            -DestinationPath "dist/WinIsland-${{ steps.ver.outputs.version }}-portable.zip" -Force
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+          BUILD_DIR: ${{ github.workspace }}\publish\WinIsland
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\WinIsland.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Release notes
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $prev = git describe --tags --abbrev=0 "$env:TAG^" 2>$null
+          $range = if ($prev) { "$prev..$env:TAG" } else { $env:TAG }
+          $changes = git log $range --no-merges --pretty=format:"- %s" |
+            Where-Object { $_ -and $_ -notmatch '^- (Merge|WIP|wip)\b' }
+          if (-not $changes) { $changes = @("- Manutenção e correções") }
+          $repo = "${{ github.repository }}"
+          $compare = if ($prev) { "**Todas as mudanças:** https://github.com/$repo/compare/$prev...$env:TAG" } else { "" }
+
+          $notes = @(
+            "## Novidades da versão $v",
+            "",
+            $changes,
+            "",
+            "## Como instalar",
+            "",
+            "- **Instalador (recomendado):** baixe ``WinIsland-$v-Setup.exe`` e execute. Ele instala o WinIsland, cria o atalho no menu Iniciar e pode iniciar junto com o Windows.",
+            "- **Portátil:** extraia ``WinIsland-$v-portable.zip`` em qualquer pasta e abra ``WinIsland.exe``.",
+            "- **Já tem instalado?** O WinIsland encontra esta versão sozinho (ao iniciar e a cada 6 horas). Instale em **Ajustes > Atualizações** ou pelo ícone na bandeja.",
+            "",
+            "Requer Windows 10 versão 2004 (build 19041) ou mais recente, 64 bits. Não precisa instalar o .NET.",
+            "",
+            "## Checksums (SHA-256)",
+            "",
+            '```',
+            (Get-Content dist/SHA256SUMS.txt),
+            '```',
+            "",
+            $compare
+          ) | ForEach-Object { $_ }
+          $notes | Set-Content release-notes.md -Encoding utf8
+          Get-Content release-notes.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: WinIsland ${{ steps.ver.outputs.version }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          files: |
+            dist/WinIsland-${{ steps.ver.outputs.version }}-Setup.exe
+            dist/WinIsland-${{ steps.ver.outputs.version }}-portable.zip
+            dist/SHA256SUMS.txt

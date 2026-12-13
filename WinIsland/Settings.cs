@@ -123,6 +123,10 @@ public sealed class AppSettings
     [JsonIgnore]
     private static string FilePath => Path.Combine(Dir, "settings.json");
 
+    /// <summary>False on the very first launch (no settings file yet).</summary>
+    [JsonIgnore]
+    public static bool LoadedFromDisk { get; private set; }
+
     private static readonly JsonSerializerOptions Opts = new()
     {
         WriteIndented = true,
@@ -135,6 +139,7 @@ public sealed class AppSettings
         {
             if (File.Exists(FilePath))
             {
+                LoadedFromDisk = true;
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Opts);
                 if (s != null) { s.Migrate(); return s; }
             }
@@ -310,12 +315,19 @@ public static class Loc
         ["tray.checkupdate"] = "Verificar atualizações",
         ["tray.installupdate"] = "Instalar atualização {0}",
         ["update.available.title"] = "Atualização disponível",
-        ["update.available.sub"] = "Versão {0} — clique com o botão direito no ícone",
+        ["update.available.sub"] = "Versão {0} — instale em Ajustes ou pelo ícone da bandeja",
         ["update.checking"] = "Procurando atualizações…",
         ["update.uptodate"] = "Você já está na versão mais recente",
         ["update.downloading"] = "Baixando atualização…",
         ["update.failed"] = "Falha ao atualizar",
         ["update.ready"] = "Instalando atualização {0}…",
+        ["section.updates"] = "Atualizações",
+        ["update.version"] = "Versão atual",
+        ["update.install"] = "Instalar versão {0}",
+        ["update.downloadingpct"] = "Baixando… {0}%",
+        ["update.retry"] = "Tentar novamente",
+        ["update.uptodate.short"] = "Atualizado",
+        ["footer.updates"] = "O WinIsland procura novas versões no GitHub ao iniciar e a cada 6 horas. A instalação só acontece quando você pede.",
     };
 
     private static readonly Dictionary<string, string> En = new()
@@ -441,11 +453,18 @@ public static class Loc
         ["tray.checkupdate"] = "Check for updates",
         ["tray.installupdate"] = "Install update {0}",
         ["update.available.title"] = "Update available",
-        ["update.available.sub"] = "Version {0} — right-click the tray icon",
+        ["update.available.sub"] = "Version {0} — install it in Settings or from the tray icon",
         ["update.checking"] = "Checking for updates…",
         ["update.uptodate"] = "You're on the latest version",
         ["update.downloading"] = "Downloading update…",
         ["update.failed"] = "Update failed",
         ["update.ready"] = "Installing update {0}…",
+        ["section.updates"] = "Updates",
+        ["update.version"] = "Current version",
+        ["update.install"] = "Install version {0}",
+        ["update.downloadingpct"] = "Downloading… {0}%",
+        ["update.retry"] = "Try again",
+        ["update.uptodate.short"] = "Up to date",
+        ["footer.updates"] = "WinIsland checks GitHub for new versions at launch and every 6 hours. It only installs when you ask.",
     };
 }

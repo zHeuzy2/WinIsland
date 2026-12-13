@@ -1,0 +1,50 @@
+name: Build
+
+# Compiles every push and pull request so broken builds are caught before a
+# release is tagged. The built app is attached to the run as an artifact.
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: dotnet restore WinIsland/WinIsland.csproj
+
+      - name: Build (Release)
+        run: dotnet build WinIsland/WinIsland.csproj -c Release --no-restore
+
+      - name: Render UI snapshots (smoke test)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -Path WinIsland/bin/x64/Release -Filter WinIsland.exe | Select-Object -First 1
+          & $exe.FullName --snapshot snapshots | Out-Host
+          $count = (Get-ChildItem snapshots -Filter *.png).Count
+          if ($count -lt 10) { throw "Expected UI snapshots, got $count" }
+
+      - name: Upload snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshots
+          path: snapshots/*.png
+          retention-days: 7

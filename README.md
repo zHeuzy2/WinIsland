@@ -1,62 +1,54 @@
 # WinIsland
 
-A **Dynamic Island** for Windows. A floating pill at the top of your screen that
-shows what's playing, a Pomodoro timer, a live camera preview, your tasks, and
-mirrors system notifications — all with fluid animations and full High-DPI
-support.
+A **Dynamic Island** for Windows. A black island that hangs from the top edge of
+your screen (or floats, if you prefer) and shows what's playing, timers, tasks,
+your calendar, system stats, clipboard history and system alerts, with fluid
+60 fps animations and full High-DPI support.
 
 Written in pure C# on top of **SkiaSharp** and **Win32** (a *layered* window with
-no WinForms/WPF), with GPU rendering and a focus on being lightweight.
+no WinForms/WPF), rendering only when something changes so it stays light.
 
 ![WinIsland demo](WinIsland/demo/C2kZ4bM65H.gif)
 
 ## ✨ Features
 
-- 🎵 **Music** — controls the active system media session (Spotify, browsers,
-  etc.) via GSMTC: play/pause, previous/next track, a scrubbable progress bar
-  with seeking, and album art. When collapsed, a thin progress line on the bottom
-  edge shows how far along the current track is.
-- 🌤️ **Weather at a glance** — when idle, the pill shows the current weather icon
-  and temperature next to the clock, using your approximate location. No API key
-  or sign-up required.
-- ⏱️ **Pomodoro timer** — Focus, Break and Long Break presets.
-- 📷 **Camera** — a live webcam preview right inside the island.
-- ✅ **Tasks** — a checklist with due date and time, editable inline.
-- 🔔 **Notifications** — mirrors Windows toast notifications on the island.
-- 🔊 **Volume & brightness HUD** — a macOS-style overlay when you change the
-  system volume or screen brightness.
-- 🔋 **Battery alerts** — charger connected/disconnected, low and critical
-  battery warnings (laptops only).
-- 📶 **Connectivity alerts** — Wi-Fi connect/disconnect (with SSID) and Bluetooth
-  device connect/disconnect.
-- 📌 **Pin mode** — double-click an empty area of the expanded panel to keep it
-  open (a brief toast confirms it); double-click again to unpin. Otherwise a
-  click-expanded panel auto-collapses after a few idle seconds.
-- 🎨 **Customization** — screen position (left/center/right), accent color,
-  language (Portuguese/English), which tabs are visible, and toggles to silence
-  individual system alerts.
-- 🖱️ **Tray icon** — a system tray icon with a right-click menu to quit the app.
-- ⬆️ **Auto-update** — checks GitHub Releases on launch and installs new versions
-  from the tray icon.
+- 🎵 **Music** — Apple Music-style player for the active media session (Spotify,
+  browsers, etc.): large artwork over a blurred backdrop, seekable progress,
+  transport controls and a volume slider that changes **only the app that is
+  playing**. Track changes animate the artwork and titles. When collapsed, the
+  island shows the artwork, the title and a live waveform in the album color.
+- ⏱️ **Timer** — iOS Clock-style Pomodoro timer (Focus, Break, Long Break) with
+  a progress ring and the finish time.
+- ✅ **Tasks** — Reminders-style checklist with due dates and times.
+- 📅 **Agenda** — upcoming events from Google Calendar (secret iCal link), with a
+  reminder on the island 10 minutes before each event.
+- 📊 **System** — CPU, memory and network widgets.
+- 📋 **Clipboard history** — recent copied text, kept in memory by default;
+  content marked private by password managers is never recorded.
+- 📷 **Camera** — a live webcam preview inside the island.
+- 🔔 **Notifications & alerts** — mirrors Windows notifications, plus volume,
+  brightness, battery and connectivity alerts.
+- 🎨 **Customization** — attached (notch) or floating style, position, accent
+  color, album-art tinting, language (Portuguese/English), visible tabs.
+- ⬆️ **Auto-update** — checks GitHub Releases at launch and every 6 hours and
+  installs new versions from **Settings › Updates** or the tray icon. Downloads
+  are verified against the SHA-256 digest GitHub publishes for each asset.
 
 ## 🚀 Getting started
 
 ### Download
 
-The easiest way is to grab the latest build from the
-[**Releases**](https://github.com/zHeuzy/WinIsland/releases) page:
+Grab the latest build from the
+[**Releases**](https://github.com/zHeuzy2/WinIsland/releases) page:
 
-- **`WinIsland-x.y.z-Setup.exe`** — the installer (recommended). It sets up
-  WinIsland, optional Windows startup, and shortcuts.
+- **`WinIsland-x.y.z-Setup.exe`** — the installer (recommended). It installs
+  WinIsland, adds shortcuts and can start it with Windows.
 - **`WinIsland-x.y.z-portable.zip`** — a portable build. Unzip anywhere and run
   `WinIsland.exe`.
 
-Once installed, WinIsland checks the Releases page on launch and lets you update
-straight from the tray icon when a new version is available.
+Both are self-contained: no .NET install is required.
 
 ### Build it yourself
-
-Prefer to build from source? You have two options.
 
 #### Prerequisites
 
@@ -70,65 +62,67 @@ cd WinIsland
 dotnet run -c Release
 ```
 
-To produce an executable:
+Developer helpers:
 
 ```bash
-dotnet build -c Release
+WinIsland.exe --snapshot <folder>   # render every screen to PNG files
+WinIsland.exe --bench               # print render time per frame for each screen
 ```
 
-The binary lands in `WinIsland/bin/x64/Release/net8.0-windows10.0.19041.0/win-x64/`.
+## 📦 Releasing a new version
 
-#### Build a full release (installer + portable zip)
+Releases are built by GitHub Actions
+([`.github/workflows/release.yml`](.github/workflows/release.yml)). To publish:
 
-`build-release.ps1` produces the same artifacts published on the Releases page.
-It needs [Inno Setup 6](https://jrsoftware.org/isdl.php) installed.
-
-```powershell
-./build-release.ps1 1.0.1
+```bash
+git tag v1.2.3
+git push origin v1.2.3
 ```
 
-This stamps the version into the build and writes
-`dist\WinIsland-1.0.1-Setup.exe` and `dist\WinIsland-1.0.1-portable.zip`.
+The workflow builds the self-contained app, the installer and the portable zip,
+writes the release notes from the commits since the previous tag, and publishes
+the GitHub Release. Installed copies detect it automatically.
 
-To quit the app, right-click the WinIsland icon in the system tray and choose
-**Exit**.
+Every push and pull request is also compiled by
+[`.github/workflows/build.yml`](.github/workflows/build.yml).
+
+`build-release.ps1` still produces the same artifacts locally (needs
+[Inno Setup 6](https://jrsoftware.org/isdl.php)).
 
 ## 🧩 Project structure
 
 | File / Folder | Responsibility |
 | --- | --- |
-| `Program.cs` | Main loop, layered Win32 window, mouse/keyboard input |
+| `Program.cs` | Main loop, layered Win32 window, input, frame pacing |
 | `Renderer.cs` | All UI drawing with SkiaSharp |
+| `Layout.cs` | Island sizes for each state |
 | `Model.cs` | Shared application state (`AppState`) |
 | `Settings.cs` | Settings persistence and localization (`Loc`) |
 | `Composer.cs` | Inline task editor |
 | `Spring.cs` | Damped-spring integrator for animations |
 | `Native.cs` | Win32 P/Invoke declarations |
-| `Services/` | Media, camera, notifications, timer, weather, battery, connectivity and the volume/brightness HUD |
+| `Services/` | Media, volume/brightness HUD, timer, calendar, clipboard, system monitor, weather, battery, connectivity, notifications, camera and updates |
 
 Settings are stored in `%AppData%\WinIsland\settings.json`.
 
-## ⚙️ Permissions
+## ⚙️ Permissions & network
 
 - **Camera**: requires camera access permission in Windows settings.
-- **Notifications**: requires *UserNotificationListener* permission. Without it,
-  music and timer alerts still work normally.
-- **Weather**: makes two background network requests — IP-based geolocation
-  (`ip-api.com`) and the forecast (`open-meteo.com`). Both are free and need no
-  API key. No other telemetry is collected; if you're offline the pill simply
-  shows the clock.
+- **Notifications**: requires *UserNotificationListener* permission.
+- **Weather**: IP-based geolocation (`ip-api.com`) and the forecast
+  (`open-meteo.com`), both free and keyless.
+- **Calendar**: only the iCal link you paste is fetched (every 10 minutes).
+- **Updates**: `api.github.com` for the latest release of this repository.
+
+No other telemetry is collected.
 
 ## 🛠️ Built with
 
 - C# / .NET 8
 - [SkiaSharp](https://github.com/mono/SkiaSharp) for rendering
-- Win32 API (UpdateLayeredWindow, keyboard hooks, GDI, tray icon)
+- [Ical.Net](https://github.com/rianjs/ical.net) for calendar parsing
+- Win32 API (UpdateLayeredWindow, DWM, hooks, Core Audio)
 - Windows Runtime APIs (GSMTC, MediaCapture, UserNotificationListener)
-
-## 🤝 Contributing
-
-Contributions are welcome! Please open an issue to discuss larger changes before
-submitting a pull request.
 
 ## 📄 License
 

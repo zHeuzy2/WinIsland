@@ -17,17 +17,21 @@ namespace WinIsland.Services;
 /// </summary>
 public sealed class UpdateService
 {
-    private const string Owner = "zHeuzy";
+    private const string Owner = "zHeuzy2";
     private const string Repo = "WinIsland";
     private const string LatestReleaseUrl =
         "https://api.github.com/repos/" + Owner + "/" + Repo + "/releases/latest";
+
+    /// <summary>Public releases page, used by the README and the installer metadata.</summary>
+    public const string ReleasesPage = "https://github.com/" + Owner + "/" + Repo + "/releases";
 
     // GitHub requires a User-Agent on every API request.
     private static readonly HttpClient Http = CreateClient();
 
     /// <summary>Details about a release that is newer than the running build.</summary>
+    /// <param name="Sha256">Expected installer hash (lowercase hex) from the release asset digest, when GitHub provides it.</param>
     public sealed record UpdateInfo(
-        Version Version, string Tag, string DownloadUrl, string AssetName, string ReleaseUrl);
+        Version Version, string Tag, string DownloadUrl, string AssetName, string ReleaseUrl, string? Sha256);
 
     public Version CurrentVersion { get; }
 
@@ -65,23 +69,27 @@ public sealed class UpdateService
             if (!TryParseVersion(tag, out var latest)) return null;
             if (latest <= CurrentVersion) return null;
 
-            // Prefer the installer asset; fall back to the portable zip.
-            string? url = null, asset = null;
+            // Prefer the installer asset; fall back to any .exe.
+            string? url = null, asset = null, sha = null;
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
                 foreach (var a in assets.EnumerateArray())
                 {
                     string name = a.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
                     string link = a.TryGetProperty("browser_download_url", out var d) ? d.GetString() ?? "" : "";
-                    if (name.Length == 0 || link.Length == 0) continue;
+                    if (name.Length == 0 || !IsTrustedDownload(link)) continue;
+                    // GitHub exposes "digest": "sha256:<hex>" for release assets.
+                    string? digest = a.TryGetProperty("digest", out var dg) ? dg.GetString() : null;
+                    string? hex = digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                        ? digest[7..].ToLowerInvariant() : null;
 
                     if (name.EndsWith("-Setup.exe", StringComparison.OrdinalIgnoreCase))
                     {
-                        url = link; asset = name; break; // best match
+                        url = link; asset = name; sha = hex; break; // best match
                     }
                     if (url == null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     {
-                        url = link; asset = name; // remember, keep looking for -Setup.exe
+                        url = link; asset = name; sha = hex; // remember, keep looking for -Setup.exe
                     }
                 }
             }
@@ -89,7 +97,7 @@ public sealed class UpdateService
             if (url == null || asset == null) return null;
 
             string htmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? "" : "";
-            return new UpdateInfo(latest, tag, url, asset, htmlUrl);
+            return new UpdateInfo(latest, tag, url, asset, htmlUrl, sha);
         }
         catch
         {
@@ -107,7 +115,8 @@ public sealed class UpdateService
     {
         string dir = Path.Combine(Path.GetTempPath(), "WinIslandUpdate");
         Directory.CreateDirectory(dir);
-        string dest = Path.Combine(dir, info.AssetName);
+        // Never let a server-provided name escape the temp folder.
+        string dest = Path.Combine(dir, Path.GetFileName(info.AssetName));
 
         using var resp = await Http.GetAsync(
             info.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -121,14 +130,37 @@ public sealed class UpdateService
         var buffer = new byte[1 << 16];
         long read = 0;
         int n;
+        using var sha = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
         while ((n = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
         {
             await dst.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+            sha.AppendData(buffer, 0, n);
             read += n;
             if (total is > 0) progress?.Report((double)read / total.Value);
         }
+        await dst.FlushAsync(ct).ConfigureAwait(false);
+        dst.Close();
+
+        // Refuse to run an installer that doesn't match the published digest.
+        if (info.Sha256 != null)
+        {
+            string actual = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
+            if (actual != info.Sha256)
+            {
+                try { File.Delete(dest); } catch { }
+                throw new InvalidDataException("Installer checksum mismatch");
+            }
+        }
 
         return dest;
+    }
+
+    /// <summary>Only accept HTTPS downloads served by GitHub for this repository.</summary>
+    private static bool IsTrustedDownload(string link)
+    {
+        if (!Uri.TryCreate(link, UriKind.Absolute, out var u) || u.Scheme != Uri.UriSchemeHttps) return false;
+        return u.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            && u.AbsolutePath.StartsWith($"/{Owner}/{Repo}/releases/download/", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -143,7 +175,7 @@ public sealed class UpdateService
             FileName = installerPath,
             UseShellExecute = true, // honour the installer's UAC manifest
             // Skip the "select install folder" steps but keep a progress UI.
-            Arguments = "/SILENT /SUPPRESSMSGBOXES /NOCANCEL",
+            Arguments = "/SILENT /SUPPRESSMSGBOXES /NOCANCEL /NORESTART",
         };
         Process.Start(psi);
     }

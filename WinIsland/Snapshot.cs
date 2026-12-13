@@ -300,5 +300,6 @@ internal static class Snapshot
         public void PasteCalendarUrl() { }
         public void DisconnectCalendar() { }
         public void SetCalendarReminders(bool enabled) { }
+        public void UpdateAction() { }
     }
 }

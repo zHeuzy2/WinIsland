@@ -60,6 +60,7 @@ public interface IIslandActions
     void PasteCalendarUrl();
     void DisconnectCalendar();
     void SetCalendarReminders(bool enabled);
+    void UpdateAction();
 }
 
 /// <summary>
@@ -1902,10 +1903,29 @@ public sealed class Renderer
         // ---- Test ----
         card = Card(y, rowH, b);
         ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), icon: "\uEA8F", tile: IosRed);
-        y += rowH + 18 * S;
+        y += rowH + 22 * S;
 
-        Text($"WinIsland {AppVersion}", b.MidX, y + 4 * S, _text, 11 * S, Fg3, SKTextAlign.Center);
-        y += 22 * S;
+        // ---- Updates ----
+        y = SectionHeader(Loc.T("section.updates"), y, b);
+        card = Card(y, rowH * 2, b);
+        InfoRow(card, y, Loc.T("update.version"), AppVersion, "\uE946", IosGray, Fg3);
+        y = NextRow(card, y);
+        var us = _state.Update;
+        string upLabel = us switch
+        {
+            UpdateStatus.Checking => Loc.T("update.checking"),
+            UpdateStatus.Available => string.Format(Loc.T("update.install"), _state.UpdateVersion),
+            UpdateStatus.Downloading => string.Format(Loc.T("update.downloadingpct"), (int)Math.Round(_state.UpdateProgress * 100)),
+            UpdateStatus.Failed => Loc.T("update.retry"),
+            _ => Loc.T("tray.checkupdate"),
+        };
+        var upColor = us is UpdateStatus.Checking or UpdateStatus.Downloading ? Fg3 : Accent;
+        ButtonRow(card, y, upLabel, upColor, () => _act.UpdateAction(), icon: "\uE895",
+            tile: us == UpdateStatus.Available ? IosGreen : IosBlue);
+        if (us == UpdateStatus.UpToDate)
+            Text(Loc.T("update.uptodate.short"), card.Right - 34 * S, Base(y + rowH / 2, 13), _text, 13 * S, Fg3, SKTextAlign.Right);
+        y += rowH;
+        y = Footer(Loc.T("footer.updates"), y, b);
 
         _settingsContentH = y - startY + 8 * S;
         EndScroll(ViewKind.Settings, list);

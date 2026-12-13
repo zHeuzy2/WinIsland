@@ -229,4 +229,11 @@ public sealed class AppState
     }
 
     public bool ExpandedRequested => Hovered || Pinned || Composer.Active;
+
+    // ---- app updates (written from background tasks, read by the renderer) ----
+    public volatile UpdateStatus Update = UpdateStatus.Idle;
+    public volatile string UpdateVersion = "";
+    public volatile float UpdateProgress;
 }
+
+public enum UpdateStatus { Idle, Checking, UpToDate, Available, Downloading, Failed }

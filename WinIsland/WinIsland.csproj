@@ -12,6 +12,8 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <ApplicationIcon>logo.ico</ApplicationIcon>
+    <!-- Local builds; the release workflow overrides it from the git tag. -->
+    <Version>1.1.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

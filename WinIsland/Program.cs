@@ -184,9 +184,10 @@ internal sealed class IslandApp : IIslandActions
         // (e.g. if the exe moved since last launch).
         SyncStartupRegistration();
 
-        // Look for a newer GitHub release shortly after launch, without blocking
-        // startup. A hit shows an alert and enables the tray "Install" item.
-        _ = CheckForUpdatesAsync(announce: true);
+        // Look for a newer GitHub release shortly after launch and every few
+        // hours, without blocking startup. A hit shows an alert and enables the
+        // tray / Settings "Install" action.
+        _ = UpdateLoopAsync();
 
         RunLoop();
 
@@ -279,21 +280,60 @@ internal sealed class IslandApp : IIslandActions
     /// </summary>
     private async Task CheckForUpdatesAsync(bool announce)
     {
+        if (_state.Update is UpdateStatus.Checking or UpdateStatus.Downloading) return;
+        var before = _state.Update;
+        _state.Update = UpdateStatus.Checking;
+        Repaint();
         try
         {
             var info = await _updates.CheckAsync();
             if (info != null)
             {
+                bool isNew = _pendingUpdate?.Version != info.Version;
                 _pendingUpdate = info;
-                ShowAlert("\uE777", Loc.T("update.available.title"),
-                    string.Format(Loc.T("update.available.sub"), "v" + info.Version), 7000);
+                _state.UpdateVersion = info.Version.ToString();
+                _state.Update = UpdateStatus.Available;
+                // Announce each new version once (startup / periodic checks), and
+                // always when the user asked.
+                if (isNew || !announce)
+                    ShowAlert("\uE777", Loc.T("update.available.title"),
+                        string.Format(Loc.T("update.available.sub"), "v" + info.Version), 7000);
             }
-            else if (!announce)
+            else
             {
-                ShowAlert("\uE73E", Loc.T("update.uptodate"), null, 4000);
+                _state.Update = _pendingUpdate != null ? UpdateStatus.Available : UpdateStatus.UpToDate;
+                if (!announce) ShowAlert("\uE73E", Loc.T("update.uptodate"), null, 4000);
             }
         }
-        catch { /* never crash the app over an update check */ }
+        catch
+        {
+            _state.Update = before == UpdateStatus.Checking ? UpdateStatus.Idle : before;
+        }
+        Repaint();
+    }
+
+    /// <summary>Checks GitHub on launch and every few hours while running.</summary>
+    private async Task UpdateLoopAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(8)); // let startup settle first
+        while (true)
+        {
+            await CheckForUpdatesAsync(announce: true);
+            await Task.Delay(TimeSpan.FromHours(6));
+        }
+    }
+
+    private void Repaint()
+    {
+        _needsRender = true;
+        PostMessage(_hwnd, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>Settings "Updates" row: install a pending update or check now.</summary>
+    public void UpdateAction()
+    {
+        if (_state.Update is UpdateStatus.Checking or UpdateStatus.Downloading) return;
+        OnTrayUpdateClicked();
     }
 
     /// <summary>Handles the tray "check / install update" entry.</summary>
@@ -320,8 +360,23 @@ internal sealed class IslandApp : IIslandActions
     {
         try
         {
+            _state.Update = UpdateStatus.Downloading;
+            _state.UpdateProgress = 0;
+            var progress = new Progress<double>(p =>
+            {
+                _state.UpdateProgress = (float)p;
+                // HUD-style alert with a live progress bar while downloading.
+                _state.SetAlert(new AlertInfo
+                {
+                    Icon = "\uE896",
+                    Title = Loc.T("update.downloading"),
+                    Progress = (float)p,
+                    Accent = (SkiaSharp.SKColor)(uint)_state.Settings.AccentArgb,
+                }, 60000);
+                Repaint();
+            });
             ShowAlert("\uE896", Loc.T("update.downloading"), "v" + update.Version, 60000);
-            string installer = await _updates.DownloadAsync(update);
+            string installer = await _updates.DownloadAsync(update, progress);
 
             ShowAlert("\uE777", string.Format(Loc.T("update.ready"), "v" + update.Version), null, 5000);
             UpdateService.LaunchInstaller(installer);
@@ -333,6 +388,7 @@ internal sealed class IslandApp : IIslandActions
         catch
         {
             _updating = false;
+            _state.Update = UpdateStatus.Failed;
             ShowAlert("\uEA39", Loc.T("update.failed"), null, 5000);
         }
     }
@@ -1180,7 +1236,28 @@ internal sealed class IslandApp : IIslandActions
     private const string RunValueName = "WinIsland";
 
     /// <summary>Re-applies the persisted startup preference to the HKCU Run key.</summary>
-    private void SyncStartupRegistration() => ApplyStartupRegistration(_state.Settings.StartWithWindows);
+    private void SyncStartupRegistration()
+    {
+        // First launch after installing: if the installer's "Start with Windows"
+        // option created the Run entry, adopt it as the setting instead of
+        // removing it.
+        if (!AppSettings.LoadedFromDisk && RunEntryExists())
+        {
+            _state.Settings.StartWithWindows = true;
+            _state.Settings.Save();
+        }
+        ApplyStartupRegistration(_state.Settings.StartWithWindows);
+    }
+
+    private static bool RunEntryExists()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKeyPath);
+            return key?.GetValue(RunValueName) != null;
+        }
+        catch { return false; }
+    }
 
     private static void ApplyStartupRegistration(bool enabled)
     {
