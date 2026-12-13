@@ -17,22 +17,22 @@ system stats and your clipboard, with smooth 60 fps animations.
 
 </div>
 
-## âœ¨ What it does
+## ✨ What it does
 
 **Hover or click the island and it opens. Move away and it closes.** In between
 it stays out of the way, showing only what matters right now.
 
 | | |
 | --- | --- |
-| ðŸŽµ **Music** | An Apple Musicâ€“style player for whatever is playing (Spotify, YouTube, any app): large artwork over a blurred backdrop, seeking, and a volume slider that changes **only the app that's playing**. Songs animate in when they change. |
-| â±ï¸ **Timer** | A Clock-style Pomodoro timer (Focus, Break, Long break) with a progress ring and the time it will finish. |
-| âœ… **Tasks** | A Reminders-style list with due dates and times; overdue items turn red. |
-| ðŸ“… **Agenda** | Your next events from Google Calendar, with a heads-up on the island 10 minutes before each one. |
-| ðŸ“Š **System** | CPU and memory gauges plus a live network chart. |
-| ðŸ“‹ **Clipboard** | The last things you copied, one click to copy again. Kept in memory only by default, and anything marked private by password managers is skipped. |
-| ðŸ”” **Alerts** | Volume, brightness, battery, Wi-Fi/Bluetooth and Windows notifications, shown on the island. |
-| ðŸŽ¨ **Yours** | Attached (notch) or floating style, position, accent color, album-art tinting, Portuguese or English, and which tabs show up. |
-| â¬†ï¸ **Updates** | Finds new versions on its own and installs them from Settings in one click. |
+| 🎵 **Music** | An Apple Music–style player for whatever is playing (Spotify, YouTube, any app): large artwork over a blurred backdrop, seeking, and a volume slider that changes **only the app that's playing**. Songs animate in when they change. |
+| ⏱️ **Timer** | A Clock-style Pomodoro timer (Focus, Break, Long break) with a progress ring and the time it will finish. |
+| ✅ **Tasks** | A Reminders-style list with due dates and times; overdue items turn red. |
+| 📅 **Agenda** | Your next events from Google Calendar, with a heads-up on the island 10 minutes before each one. |
+| 📊 **System** | CPU and memory gauges plus a live network chart. |
+| 📋 **Clipboard** | The last things you copied, one click to copy again. Kept in memory only by default, and anything marked private by password managers is skipped. |
+| 🔔 **Alerts** | Volume, brightness, battery, Wi-Fi/Bluetooth and Windows notifications, shown on the island. |
+| 🎨 **Yours** | Attached (notch) or floating style, position, accent color, album-art tinting, Portuguese or English, and which tabs show up. |
+| ⬆️ **Updates** | Finds new versions on its own and installs them from Settings in one click. |
 
 ### A closer look
 
@@ -51,7 +51,7 @@ it stays out of the way, showing only what matters right now.
   </tr>
 </table>
 
-## ðŸš€ Install
+## 🚀 Install
 
 1. Download **`WinIsland-x.y.z-Setup.exe`** from the
    [latest release](https://github.com/zHeuzy2/WinIsland/releases/latest).
@@ -68,11 +68,11 @@ To quit, right-click the WinIsland icon in the system tray and choose **Exit**.
 
 ### Connect your calendar
 
-In Google Calendar open **Settings â€º your calendar â€º Secret address in iCal
-format** and copy the link. Then in WinIsland go to **Settings â€º Calendar** and
+In Google Calendar open **Settings › your calendar › Secret address in iCal
+format** and copy the link. Then in WinIsland go to **Settings › Calendar** and
 click **Paste copied iCal link**.
 
-## ðŸ”’ Privacy
+## 🔒 Privacy
 
 WinIsland has no account and no telemetry. It only talks to:
 
@@ -82,7 +82,7 @@ WinIsland has no account and no telemetry. It only talks to:
 
 Settings and tasks live in `%AppData%\WinIsland\settings.json`.
 
-## ðŸ› ï¸ For developers
+## 🛠️ For developers
 
 Built in C# / .NET 8 on [SkiaSharp](https://github.com/mono/SkiaSharp) and raw
 Win32 (a layered window, no WinForms/WPF). The island only redraws when
@@ -131,6 +131,6 @@ GitHub publishes for each file.
 | `Snapshot.cs` / `Demo.cs` | Screenshot, benchmark and demo tooling |
 | `installer/` | Inno Setup script |
 
-## ðŸ“„ License
+## 📄 License
 
 MIT. See [`LICENSE`](LICENSE).
