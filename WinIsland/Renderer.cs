@@ -208,6 +208,9 @@ public sealed class Renderer
             float vf = EaseOut(Clamp01((float)((timeSec - _viewChangedAt) / 0.24)));
             if (vf < 1f) _animating = true;
 
+            // Apple-Music-style blurred artwork behind the whole panel.
+            DrawMusicBackdrop(rect, ea);
+
             canvas.Save();
             canvas.ClipRect(new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom - navH));
             BeginLayer(ea * (0.25f + 0.75f * vf), (1 - ea) * 9 * S);
@@ -566,7 +569,10 @@ public sealed class Renderer
             var v = tabs[i];
             var tr = new SKRect(bar.Left + i * tabW, bar.Top, bar.Left + (i + 1) * tabW, bar.Bottom);
             float on = Anim("nav.on." + v, v == _state.View ? 1 : 0, 14);
-            var col = Lerp(Fg2, v == ViewKind.Music && _glow > 0.01f ? _theme : Accent, on);
+            // Over the artwork backdrop a colored icon gets lost; use white there.
+            bool overBackdrop = _anim.TryGetValue("music.backdrop", out var bd) && bd > 0.5f;
+            var activeCol = overBackdrop ? Fg : Accent;
+            var col = Lerp(Fg2, activeCol, on);
             Icon(TabIcon(v), tr.MidX, tr.MidY, (15 + on) * S, col);
             AddRegion(SKRect.Inflate(tr, -3 * S, -3 * S), () => _act.SelectView(v), hover: v != _state.View);
         }
@@ -579,45 +585,54 @@ public sealed class Renderer
     private void DrawMusic(SKRect b)
     {
         var media = _state.Media;
-        float padX = 20 * S;
         bool has = media.HasSession && !string.IsNullOrEmpty(media.Title);
+
+        // ---- hero artwork: fills the body height on the left ----
+        float pad = 16 * S;
+        float artSize = b.Height - pad * 2;
+        var ar = new SKRect(b.Left + pad, b.Top + pad, b.Left + pad + artSize, b.Top + pad + artSize);
+        float artR = 12 * S;
+
+        using (var sh = new SKPaint
+        {
+            IsAntialias = true,
+            Color = new SKColor(0, 0, 0, 130),
+            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 12 * S),
+        })
+            _c.DrawRoundRect(new SKRect(ar.Left + 6 * S, ar.Top + 10 * S, ar.Right - 6 * S, ar.Bottom + 8 * S), artR, artR, sh);
+
+        // Artwork shrinks a little while paused, like Apple Music.
+        float playing = Anim("music.playing", has && media.IsPlaying ? 1 : 0, 9);
+        float inset = (1 - playing) * 7 * S;
+        var shown = SKRect.Inflate(ar, -inset, -inset);
+        if (has && media.Art != null) DrawRoundImage(media.Art, shown, artR);
+        else
+        {
+            RoundRect(shown, artR, White(0.09f));
+            Icon("\uE8D6", shown.MidX, shown.MidY, 38 * S, White(0.32f));
+        }
+        using (var edge = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1 * S, Color = White(0.08f) })
+            _c.DrawRoundRect(shown, artR, artR, edge);
+
+        // ---- right column ----
+        float x0 = ar.Right + 18 * S, x1 = b.Right - 20 * S;
+        float top = ar.Top;
 
         if (!has)
         {
-            Icon("\uE8D6", b.MidX, b.Top + 56 * S, 28 * S, Fg3);
-            Text(Loc.T("music.nothing"), b.MidX, b.Top + 98 * S, _textSemi, 13 * S, Fg2, SKTextAlign.Center);
-            DrawVolumeRow(b, b.Bottom - 30 * S);
+            Text(Loc.T("music.nothing"), x0, top + 22 * S, _display, 16 * S, Fg);
+            foreach (var (line, i) in Wrap(Loc.T("music.hint"), _text, 12 * S, x1 - x0).Take(2).Select((l, i) => (l, i)))
+                Text(line, x0, top + 42 * S + i * 16 * S, _text, 12 * S, Fg2);
+            DrawVolume(x0, x1, ar.Bottom - 8 * S);
             return;
         }
 
-        // ---- header: artwork + titles ----
-        float artSize = 64 * S;
-        var ar = new SKRect(b.Left + padX, b.Top + 20 * S, b.Left + padX + artSize, b.Top + 20 * S + artSize);
-        if (_glow > 0.01f)
-        {
-            using var sh = new SKPaint
-            {
-                IsAntialias = true,
-                Color = _theme.WithAlpha((byte)(110 * _glow)),
-                MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 10 * S),
-            };
-            _c.DrawRoundRect(new SKRect(ar.Left + 4 * S, ar.Top + 8 * S, ar.Right - 4 * S, ar.Bottom + 6 * S), 14 * S, 14 * S, sh);
-        }
-        if (media.Art != null) DrawRoundImage(media.Art, ar, 14 * S);
-        else
-        {
-            RoundRect(ar, 14 * S, White(0.08f));
-            Icon("\uE8D6", ar.MidX, ar.MidY, 24 * S, Fg2);
-        }
-
-        float tx = ar.Right + 14 * S;
-        float tmax = b.Right - padX - tx - 26 * S;
-        Text(Truncate(media.Title, _display, 16 * S, tmax), tx, ar.Top + 27 * S, _display, 16 * S, Fg);
+        float w = x1 - x0;
+        Text(Truncate(media.Title, _displayBold, 16.5f * S, w), x0, top + 20 * S, _displayBold, 16.5f * S, Fg);
         string artist = string.IsNullOrEmpty(media.Artist) ? "—" : media.Artist;
-        Text(Truncate(artist, _text, 12.5f * S, tmax), tx, ar.Top + 47 * S, _text, 12.5f * S, Fg2);
-        DrawBars(b.Right - padX, ar.Top + 22 * S, media.IsPlaying);
+        Text(Truncate(artist, _text, 13 * S, w), x0, top + 40 * S, _text, 13 * S, Fg2);
 
-        // ---- progress ----
+        // ---- scrubber: thin bar that thickens under the cursor, no knob ----
         double dur = media.DurationSec;
         double elapsed = ComputeElapsed(media);
         bool seeking = _state.MediaSeeking || DateTime.UtcNow.Ticks < _state.MediaSeekStickyTicks;
@@ -628,69 +643,188 @@ public sealed class Renderer
             if (dur > 0) elapsed = prog * dur;
         }
 
-        float barY = ar.Bottom + 22 * S;
-        float bl = b.Left + padX, br = b.Right - padX;
-        var hit = new SKRect(bl - 6 * S, barY - 11 * S, br + 6 * S, barY + 11 * S);
+        float barY = top + 64 * S;
+        var hit = new SKRect(x0 - 4 * S, barY - 10 * S, x1 + 4 * S, barY + 10 * S);
         bool hot = dur > 0 && (Hot(hit) || _state.MediaSeeking);
         float grow = Anim("seek.hot", hot ? 1 : 0, 18);
-        float bh = (4 + 2 * grow) * S;
-        RoundRect(new SKRect(bl, barY - bh / 2, br, barY + bh / 2), bh / 2, White(0.13f));
+        float bh = (4 + 3 * grow) * S;
+        RoundRect(new SKRect(x0, barY - bh / 2, x1, barY + bh / 2), bh / 2, White(0.2f));
         if (prog > 0)
-            RoundRect(new SKRect(bl, barY - bh / 2, bl + (br - bl) * prog, barY + bh / 2), bh / 2, _theme);
-        if (grow > 0.01f)
-            Circle(bl + (br - bl) * prog, barY, 6.5f * S * grow, Fg);
+            RoundRect(new SKRect(x0, barY - bh / 2, x0 + (x1 - x0) * prog, barY + bh / 2), bh / 2,
+                White(0.72f + 0.25f * grow));
         if (_interactive && dur > 0)
             AddDragRegion(hit,
-                f => _act.MediaSeekPreview(BarFraction(hit, bl, br, f)),
-                f => _act.MediaSeek(BarFraction(hit, bl, br, f)));
+                f => _act.MediaSeekPreview(BarFraction(hit, x0, x1, f)),
+                f => _act.MediaSeek(BarFraction(hit, x0, x1, f)));
 
+        var timeCol = Lerp(Fg2, Fg, grow);
         string el = PomodoroTimer.Format((int)elapsed);
         string rem = dur > 0 ? "-" + PomodoroTimer.Format((int)Math.Max(0, dur - elapsed)) : "--:--";
-        Text(el, bl, barY + 18 * S, _text, 10.5f * S, Fg3);
-        Text(rem, br, barY + 18 * S, _text, 10.5f * S, Fg3, SKTextAlign.Right);
+        Text(el, x0, barY + 17 * S, _textSemi, 10.5f * S, timeCol);
+        Text(rem, x1, barY + 17 * S, _textSemi, 10.5f * S, timeCol, SKTextAlign.Right);
 
-        // ---- transport ----
-        float cy = barY + 44 * S;
-        float gap = 58 * S;
-        IconButton("\uE892", b.MidX - gap, cy, 19 * S, 20 * S, () => _act.MediaControl("previous"));
-        IconButton("\uE893", b.MidX + gap, cy, 19 * S, 20 * S, () => _act.MediaControl("next"));
+        // ---- transport: solid vector glyphs ----
+        float cy = top + 106 * S;
+        float cx = (x0 + x1) / 2f;
+        float gap = 54 * S;
+        TransportButton(cx - gap, cy, 17 * S, 22 * S, () => _act.MediaControl("previous"), (x, y, s) => DrawSkip(x, y, s, forward: false));
+        TransportButton(cx + gap, cy, 17 * S, 22 * S, () => _act.MediaControl("next"), (x, y, s) => DrawSkip(x, y, s, forward: true));
+        if (media.IsPlaying)
+            TransportButton(cx, cy, 24 * S, 26 * S, () => _act.MediaControl("toggle"), DrawPause);
+        else
+            TransportButton(cx, cy, 24 * S, 26 * S, () => _act.MediaControl("toggle"), DrawPlay);
 
-        float pr = 22 * S;
-        var playRect = new SKRect(b.MidX - pr, cy - pr, b.MidX + pr, cy + pr);
-        Circle(b.MidX, cy, pr, Fg);
-        // Nudge the play glyph right a hair so it looks optically centered.
-        Icon(media.IsPlaying ? "\uE769" : "\uE768", b.MidX + (media.IsPlaying ? 0 : 1.5f * S), cy, 17 * S, new SKColor(8, 8, 10));
-        AddRegion(playRect, () => _act.MediaControl("toggle"), radius: pr, dark: true);
-
-        DrawVolumeRow(b, cy + 42 * S);
+        DrawVolume(x0, x1, ar.Bottom - 8 * S);
     }
 
-    private void DrawVolumeRow(SKRect b, float cy)
+    /// <summary>A borderless transport control with a press-scale and hover circle.</summary>
+    private void TransportButton(float cx, float cy, float size, float hitR, Action onClick,
+        Action<float, float, float> glyph)
+    {
+        var r = new SKRect(cx - hitR, cy - hitR, cx + hitR, cy + hitR);
+        bool pressed = Hot(r) && _state.PointerDown;
+        float k = Anim($"tp:{(int)(cx / S)}", pressed ? 0.86f : 1f, 24);
+        AddRegion(r, onClick, radius: hitR);
+        glyph(cx, cy, size * k);
+    }
+
+    /// <summary>Apple-Music-style volume: small speaker, slim slider, big speaker.</summary>
+    private void DrawVolume(float x0, float x1, float cy)
     {
         if (_state.Volume < 0) return; // no audio endpoint
-        float padX = 20 * S;
         float level = _state.VolumeDragging ? _state.VolumeDragValue : (_state.Muted ? 0f : _state.Volume);
-        string glyph = level <= 0.001f ? "\uE74F" : level < 0.33f ? "\uE993" : level < 0.66f ? "\uE994" : "\uE995";
 
-        float ix = b.Left + padX + 8 * S;
-        IconButton(glyph, ix, cy, 14 * S, 15 * S, () => _act.ToggleMute());
+        // Low end doubles as the mute toggle.
+        float lx = x0 + 6 * S;
+        Icon(level <= 0.001f ? "\uE74F" : "\uE993", lx, cy, 11 * S, Fg2);
+        AddRegion(new SKRect(lx - 11 * S, cy - 11 * S, lx + 11 * S, cy + 11 * S), () => _act.ToggleMute(), radius: 11 * S);
+        float rx = x1 - 7 * S;
+        Icon("\uE995", rx, cy, 12 * S, Fg2);
 
-        float sl = ix + 22 * S, sr = b.Right - padX - 36 * S;
-        var hit = new SKRect(sl - 6 * S, cy - 11 * S, sr + 6 * S, cy + 11 * S);
+        float sl = lx + 15 * S, sr = rx - 15 * S;
+        var hit = new SKRect(sl - 4 * S, cy - 10 * S, sr + 4 * S, cy + 10 * S);
         bool hot = Hot(hit) || _state.VolumeDragging;
         float grow = Anim("vol.hot", hot ? 1 : 0, 18);
         float shown = _state.VolumeDragging ? level : Anim("vol.level", level, 18);
-        float bh = (4 + 2 * grow) * S;
-        RoundRect(new SKRect(sl, cy - bh / 2, sr, cy + bh / 2), bh / 2, White(0.13f));
+        float bh = (4 + 3 * grow) * S;
+        RoundRect(new SKRect(sl, cy - bh / 2, sr, cy + bh / 2), bh / 2, White(0.2f));
         if (shown > 0)
-            RoundRect(new SKRect(sl, cy - bh / 2, sl + (sr - sl) * shown, cy + bh / 2), bh / 2, White(0.85f));
-        if (grow > 0.01f) Circle(sl + (sr - sl) * shown, cy, 6.5f * S * grow, Fg);
-        Text($"{Math.Round(level * 100)}", b.Right - padX, Base(cy, 11.5f), _display, 11.5f * S, Fg2, SKTextAlign.Right);
+            RoundRect(new SKRect(sl, cy - bh / 2, sl + (sr - sl) * shown, cy + bh / 2), bh / 2, White(0.72f + 0.25f * grow));
 
         if (_interactive)
             AddDragRegion(hit,
                 f => _act.VolumePreview(BarFraction(hit, sl, sr, f)),
                 f => _act.VolumeCommit(BarFraction(hit, sl, sr, f)));
+    }
+
+    // ---- vector transport glyphs (filled, softly rounded) ----
+
+    private SKPaint GlyphPaint() => new()
+    {
+        IsAntialias = true, Color = Fg, Style = SKPaintStyle.StrokeAndFill,
+        StrokeJoin = SKStrokeJoin.Round, StrokeWidth = 2.2f * S,
+    };
+
+    private void Triangle(SKPath p, float left, float cy, float w, float h, bool forward)
+    {
+        if (forward)
+        {
+            p.MoveTo(left, cy - h / 2); p.LineTo(left + w, cy); p.LineTo(left, cy + h / 2);
+        }
+        else
+        {
+            p.MoveTo(left + w, cy - h / 2); p.LineTo(left, cy); p.LineTo(left + w, cy + h / 2);
+        }
+        p.Close();
+    }
+
+    private void DrawPlay(float cx, float cy, float size)
+    {
+        using var p = GlyphPaint();
+        using var path = new SKPath();
+        float h = size, w = size * 0.86f;
+        // Optical centering: a triangle's visual center sits left of its box center.
+        Triangle(path, cx - w / 2 + size * 0.08f, cy, w, h, true);
+        _c.DrawPath(path, p);
+    }
+
+    private void DrawPause(float cx, float cy, float size)
+    {
+        using var p = new SKPaint { IsAntialias = true, Color = Fg };
+        float bw = size * 0.28f, h = size * 0.96f, gap = size * 0.2f;
+        float r = bw * 0.32f;
+        _c.DrawRoundRect(new SKRect(cx - gap / 2 - bw, cy - h / 2, cx - gap / 2, cy + h / 2), r, r, p);
+        _c.DrawRoundRect(new SKRect(cx + gap / 2, cy - h / 2, cx + gap / 2 + bw, cy + h / 2), r, r, p);
+    }
+
+    private void DrawSkip(float cx, float cy, float size, bool forward)
+    {
+        using var p = GlyphPaint();
+        using var path = new SKPath();
+        float h = size * 0.78f, w = size * 0.6f;
+        float left = cx - w;
+        Triangle(path, left, cy, w, h, forward);
+        Triangle(path, left + w * 0.92f, cy, w, h, forward);
+        _c.DrawPath(path, p);
+    }
+
+    // ---- blurred-artwork backdrop ----
+
+    private SKImage? _backdropSrc, _backdrop;
+
+    /// <summary>A tiny, blurred, saturated copy of the artwork (rebuilt only when the art changes).</summary>
+    private SKImage? Backdrop(SKImage art)
+    {
+        if (ReferenceEquals(art, _backdropSrc) && _backdrop != null) return _backdrop;
+        _backdrop?.Dispose();
+        _backdrop = null;
+        _backdropSrc = art;
+        try
+        {
+            const int N = 64;
+            using var surf = SKSurface.Create(new SKImageInfo(N, N, SKColorType.Rgba8888, SKAlphaType.Premul));
+            if (surf == null) return null;
+            const float s = 1.45f, lr = 0.2126f, lg = 0.7152f, lb = 0.0722f;
+            var sat = new[]
+            {
+                lr * (1 - s) + s, lg * (1 - s), lb * (1 - s), 0, 0,
+                lr * (1 - s), lg * (1 - s) + s, lb * (1 - s), 0, 0,
+                lr * (1 - s), lg * (1 - s), lb * (1 - s) + s, 0, 0,
+                0, 0, 0, 1, 0,
+            };
+            using var paint = new SKPaint
+            {
+                FilterQuality = SKFilterQuality.Medium,
+                ColorFilter = SKColorFilter.CreateColorMatrix(sat),
+                ImageFilter = SKImageFilter.CreateBlur(7, 7, SKShaderTileMode.Clamp),
+            };
+            surf.Canvas.DrawImage(art, new SKRect(-8, -8, N + 8, N + 8), paint);
+            _backdrop = surf.Snapshot();
+        }
+        catch { _backdrop = null; }
+        return _backdrop;
+    }
+
+    /// <summary>Paints the blurred artwork behind the whole panel while on the Music tab.</summary>
+    private void DrawMusicBackdrop(SKRect rect, float alpha)
+    {
+        var media = _state.Media;
+        bool has = media.HasSession && !string.IsNullOrEmpty(media.Title) && media.Art != null;
+        float on = Anim("music.backdrop", _state.View == ViewKind.Music && has ? 1 : 0, 8);
+        float a = on * alpha;
+        if (a < 0.01f || media.Art == null) return;
+        var img = Backdrop(media.Art);
+        if (img == null) return;
+
+        using (var p = new SKPaint { FilterQuality = SKFilterQuality.High, Color = SKColors.White.WithAlpha((byte)(255 * a)) })
+            _c.DrawImage(img, FitCover(img.Width, img.Height, SKRect.Inflate(rect, 20 * S, 20 * S)), p);
+
+        // Darken for legibility: lighter at the top, deeper toward the tab bar.
+        using var shade = new SKPaint();
+        shade.Shader = SKShader.CreateLinearGradient(new SKPoint(0, rect.Top), new SKPoint(0, rect.Bottom),
+            new[] { new SKColor(0, 0, 0, (byte)(95 * a)), new SKColor(0, 0, 0, (byte)(175 * a)) },
+            new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+        _c.DrawRect(rect, shade);
     }
 
     // =====================================================================

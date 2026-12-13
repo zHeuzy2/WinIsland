@@ -22,7 +22,7 @@ public static class Layout
         if (s.View == ViewKind.Tasks && s.Composer.Active) return (ExpandedW, 318);
         return s.View switch
         {
-            ViewKind.Music => (ExpandedW, 266),
+            ViewKind.Music => (ExpandedW, 236),
             ViewKind.Timer => (ExpandedW, 204),
             ViewKind.Camera => (ExpandedW, 276),
             ViewKind.Tasks => (ExpandedW, 300),

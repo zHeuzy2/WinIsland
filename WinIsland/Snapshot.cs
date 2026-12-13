@@ -60,6 +60,18 @@ internal static class Snapshot
             Shot("expanded-" + v.ToString().ToLowerInvariant(), true);
         }
 
+        state.View = ViewKind.Music;
+        var playing = state.Media;
+        state.Media = new MediaSnapshot
+        {
+            HasSession = true, IsPlaying = false, Title = playing.Title, Artist = playing.Artist,
+            Art = playing.Art, ArtColor = playing.ArtColor, PositionSec = 83, DurationSec = 243,
+        };
+        Shot("expanded-music-paused", true);
+        state.Media = new MediaSnapshot();
+        Shot("expanded-music-empty", true);
+        state.Media = playing;
+
         state.View = ViewKind.Settings;
         state.Scroll[(int)ViewKind.Settings] = 380 * Scale;
         Shot("expanded-settings-scrolled", true);
