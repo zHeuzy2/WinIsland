@@ -184,7 +184,7 @@ public sealed class Renderer
             speed = (Math.Abs(rect.Width - _lastRect.Width) + 1.6f * Math.Abs(rect.Height - _lastRect.Height)) / _dt / S;
         _lastRect = rect;
         float goo = Anim("goo", Clamp01(speed / 1100f), speed > 1 ? 14 : 6);
-        float shoulder = attached ? (11 + 6 * e) * S * (1 + 1.4f * goo) : 0;
+        float shoulder = attached ? (11 + 9 * e) * S * (1 + 1.4f * goo) : 0;
 
         using var shape = BuildShape(rect, radius, shoulder, attached);
         DrawBody(rect, shape, radius, e, attached);
@@ -372,7 +372,7 @@ public sealed class Renderer
             float rad = Math.Max(rect.Width, rect.Height) * 0.95f;
             tint.Shader = SKShader.CreateRadialGradient(center, rad,
                 new[] { _theme.WithAlpha((byte)(62 * glow)), _theme.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            _c.DrawRect(rect, tint);
+            _c.DrawRect(SKRect.Inflate(rect, 60 * S, 0), tint);
             _c.Restore();
         }
 
@@ -1054,11 +1054,11 @@ public sealed class Renderer
         var img = Backdrop(media.Art);
         if (img == null) return;
 
-        var dst = SKRect.Inflate(rect, 20 * S, 20 * S);
-        // Keep the artwork inside the body (not the attached-mode shoulders,
-        // which should stay black like the screen edge they melt into).
+        var dst = SKRect.Inflate(rect, 60 * S, 20 * S);
+        // Cover the attached-mode shoulders too, so the open island reads as
+        // one continuous surface melting into the screen edge.
+        var cover = SKRect.Inflate(rect, 60 * S, 0);
         _c.Save();
-        _c.ClipRect(rect);
         // Cross-fade from the previous track's backdrop during the swap.
         float t = EaseInOut(ArtT);
         if (t < 1 && _prevArt != null && Backdrop(_prevArt) is { } prev)
@@ -1076,7 +1076,7 @@ public sealed class Renderer
         shade.Shader = SKShader.CreateLinearGradient(new SKPoint(0, rect.Top), new SKPoint(0, rect.Bottom),
             new[] { new SKColor(0, 0, 0, (byte)(95 * a)), new SKColor(0, 0, 0, (byte)(175 * a)) },
             new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-        _c.DrawRect(rect, shade);
+        _c.DrawRect(cover, shade);
         _c.Restore();
     }
 
