@@ -1,129 +1,138 @@
+<div align="center">
+
+<img src="WinIsland/logo.ico" width="72" alt="WinIsland logo" />
+
 # WinIsland
 
-A **Dynamic Island** for Windows. A black island that hangs from the top edge of
-your screen (or floats, if you prefer) and shows what's playing, timers, tasks,
-your calendar, system stats, clipboard history and system alerts, with fluid
-60 fps animations and full High-DPI support.
+**The Dynamic Island, made for Windows.**
 
-Written in pure C# on top of **SkiaSharp** and **Win32** (a *layered* window with
-no WinForms/WPF), rendering only when something changes so it stays light.
+A black island that hangs from the top of your screen like a notch and turns into
+whatever you need: a music player, a timer, your tasks, your calendar, live
+system stats and your clipboard, with smooth 60 fps animations.
 
-![WinIsland demo](WinIsland/demo/C2kZ4bM65H.gif)
+[![Release](https://img.shields.io/github/v/release/zHeuzy2/WinIsland?label=download&color=0A84FF)](https://github.com/zHeuzy2/WinIsland/releases/latest)
+[![Build](https://github.com/zHeuzy2/WinIsland/actions/workflows/build.yml/badge.svg)](https://github.com/zHeuzy2/WinIsland/actions/workflows/build.yml)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
-## ✨ Features
+<img src="WinIsland/demo/winisland-demo.gif" width="720" alt="WinIsland demo: music, track change, timer, tasks, system stats and settings" />
 
-- 🎵 **Music** — Apple Music-style player for the active media session (Spotify,
-  browsers, etc.): large artwork over a blurred backdrop, seekable progress,
-  transport controls and a volume slider that changes **only the app that is
-  playing**. Track changes animate the artwork and titles. When collapsed, the
-  island shows the artwork, the title and a live waveform in the album color.
-- ⏱️ **Timer** — iOS Clock-style Pomodoro timer (Focus, Break, Long Break) with
-  a progress ring and the finish time.
-- ✅ **Tasks** — Reminders-style checklist with due dates and times.
-- 📅 **Agenda** — upcoming events from Google Calendar (secret iCal link), with a
-  reminder on the island 10 minutes before each event.
-- 📊 **System** — CPU, memory and network widgets.
-- 📋 **Clipboard history** — recent copied text, kept in memory by default;
-  content marked private by password managers is never recorded.
-- 📷 **Camera** — a live webcam preview inside the island.
-- 🔔 **Notifications & alerts** — mirrors Windows notifications, plus volume,
-  brightness, battery and connectivity alerts.
-- 🎨 **Customization** — attached (notch) or floating style, position, accent
-  color, album-art tinting, language (Portuguese/English), visible tabs.
-- ⬆️ **Auto-update** — checks GitHub Releases at launch and every 6 hours and
-  installs new versions from **Settings › Updates** or the tray icon. Downloads
-  are verified against the SHA-256 digest GitHub publishes for each asset.
+</div>
 
-## 🚀 Getting started
+## ✨ What it does
 
-### Download
+**Hover or click the island and it opens. Move away and it closes.** In between
+it stays out of the way, showing only what matters right now.
 
-Grab the latest build from the
-[**Releases**](https://github.com/zHeuzy2/WinIsland/releases) page:
+| | |
+| --- | --- |
+| 🎵 **Music** | An Apple Music–style player for whatever is playing (Spotify, YouTube, any app): large artwork over a blurred backdrop, seeking, and a volume slider that changes **only the app that's playing**. Songs animate in when they change. |
+| ⏱️ **Timer** | A Clock-style Pomodoro timer (Focus, Break, Long break) with a progress ring and the time it will finish. |
+| ✅ **Tasks** | A Reminders-style list with due dates and times; overdue items turn red. |
+| 📅 **Agenda** | Your next events from Google Calendar, with a heads-up on the island 10 minutes before each one. |
+| 📊 **System** | CPU and memory gauges plus a live network chart. |
+| 📋 **Clipboard** | The last things you copied, one click to copy again. Kept in memory only by default, and anything marked private by password managers is skipped. |
+| 🔔 **Alerts** | Volume, brightness, battery, Wi-Fi/Bluetooth and Windows notifications, shown on the island. |
+| 🎨 **Yours** | Attached (notch) or floating style, position, accent color, album-art tinting, Portuguese or English, and which tabs show up. |
+| ⬆️ **Updates** | Finds new versions on its own and installs them from Settings in one click. |
 
-- **`WinIsland-x.y.z-Setup.exe`** — the installer (recommended). It installs
-  WinIsland, adds shortcuts and can start it with Windows.
-- **`WinIsland-x.y.z-portable.zip`** — a portable build. Unzip anywhere and run
-  `WinIsland.exe`.
+### A closer look
 
-Both are self-contained: no .NET install is required.
+<table>
+  <tr>
+    <td align="center"><img src="WinIsland/demo/screens/compact-music.png" width="400" alt="Compact island playing music" /><br /><sub>Closed: artwork and a live waveform</sub></td>
+    <td align="center"><img src="WinIsland/demo/screens/music.png" width="400" alt="Music player" /><br /><sub>Music player</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="WinIsland/demo/screens/timer.png" width="400" alt="Timer" /><br /><sub>Timer</sub></td>
+    <td align="center"><img src="WinIsland/demo/screens/tasks.png" width="400" alt="Tasks" /><br /><sub>Tasks</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="WinIsland/demo/screens/system.png" width="400" alt="System stats" /><br /><sub>System</sub></td>
+    <td align="center"><img src="WinIsland/demo/screens/settings.png" width="400" alt="Settings" /><br /><sub>Settings</sub></td>
+  </tr>
+</table>
 
-### Build it yourself
+## 🚀 Install
 
-#### Prerequisites
+1. Download **`WinIsland-x.y.z-Setup.exe`** from the
+   [latest release](https://github.com/zHeuzy2/WinIsland/releases/latest).
+2. Run it. It installs WinIsland, adds a Start menu shortcut and can start it
+   with Windows.
 
-- Windows 10 version 19041 (2004) or later
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+Prefer not to install? Grab **`WinIsland-x.y.z-portable.zip`**, unzip it
+anywhere and run `WinIsland.exe`.
 
-#### Run from source
+Requires Windows 10 version 2004 (build 19041) or later, 64-bit. Nothing else to
+install: .NET is bundled.
+
+To quit, right-click the WinIsland icon in the system tray and choose **Exit**.
+
+### Connect your calendar
+
+In Google Calendar open **Settings › your calendar › Secret address in iCal
+format** and copy the link. Then in WinIsland go to **Settings › Calendar** and
+click **Paste copied iCal link**.
+
+## 🔒 Privacy
+
+WinIsland has no account and no telemetry. It only talks to:
+
+- `ip-api.com` and `open-meteo.com` for the weather (approximate location, no key);
+- the iCal link you paste, every 10 minutes;
+- `api.github.com` to check for new versions.
+
+Settings and tasks live in `%AppData%\WinIsland\settings.json`.
+
+## 🛠️ For developers
+
+Built in C# / .NET 8 on [SkiaSharp](https://github.com/mono/SkiaSharp) and raw
+Win32 (a layered window, no WinForms/WPF). The island only redraws when
+something changes, and animations are paced to the display's refresh rate.
 
 ```bash
 cd WinIsland
 dotnet run -c Release
 ```
 
-Developer helpers:
+Helpers built into the app:
 
 ```bash
-WinIsland.exe --snapshot <folder>   # render every screen to PNG files
-WinIsland.exe --bench               # print render time per frame for each screen
+WinIsland.exe --snapshot <folder>                 # every screen as PNG
+WinIsland.exe --bench                             # render time per frame
+WinIsland.exe --demo <out.mkv> <assets> <stills>  # the README walkthrough
 ```
 
-## 📦 Releasing a new version
+`./build-demo.ps1` regenerates the GIF and screenshots above (needs ffmpeg).
 
-Releases are built by GitHub Actions
-([`.github/workflows/release.yml`](.github/workflows/release.yml)). To publish:
+### Releasing
+
+Every push is compiled by
+[`build.yml`](.github/workflows/build.yml). To publish a version:
 
 ```bash
 git tag v1.2.3
 git push origin v1.2.3
 ```
 
-The workflow builds the self-contained app, the installer and the portable zip,
-writes the release notes from the commits since the previous tag, and publishes
-the GitHub Release. Installed copies detect it automatically.
+[`release.yml`](.github/workflows/release.yml) builds the app, the installer
+and the portable zip, writes the release notes from the commits since the last
+version, and publishes the GitHub release. Installed copies find it within six
+hours and offer to install it; downloads are checked against the SHA-256
+GitHub publishes for each file.
 
-Every push and pull request is also compiled by
-[`.github/workflows/build.yml`](.github/workflows/build.yml).
+### Project layout
 
-`build-release.ps1` still produces the same artifacts locally (needs
-[Inno Setup 6](https://jrsoftware.org/isdl.php)).
-
-## 🧩 Project structure
-
-| File / Folder | Responsibility |
+| Path | What's in it |
 | --- | --- |
-| `Program.cs` | Main loop, layered Win32 window, input, frame pacing |
-| `Renderer.cs` | All UI drawing with SkiaSharp |
+| `Program.cs` | Window, input, main loop and frame pacing |
+| `Renderer.cs` | Everything you see, drawn with SkiaSharp |
 | `Layout.cs` | Island sizes for each state |
-| `Model.cs` | Shared application state (`AppState`) |
-| `Settings.cs` | Settings persistence and localization (`Loc`) |
-| `Composer.cs` | Inline task editor |
-| `Spring.cs` | Damped-spring integrator for animations |
-| `Native.cs` | Win32 P/Invoke declarations |
-| `Services/` | Media, volume/brightness HUD, timer, calendar, clipboard, system monitor, weather, battery, connectivity, notifications, camera and updates |
-
-Settings are stored in `%AppData%\WinIsland\settings.json`.
-
-## ⚙️ Permissions & network
-
-- **Camera**: requires camera access permission in Windows settings.
-- **Notifications**: requires *UserNotificationListener* permission.
-- **Weather**: IP-based geolocation (`ip-api.com`) and the forecast
-  (`open-meteo.com`), both free and keyless.
-- **Calendar**: only the iCal link you paste is fetched (every 10 minutes).
-- **Updates**: `api.github.com` for the latest release of this repository.
-
-No other telemetry is collected.
-
-## 🛠️ Built with
-
-- C# / .NET 8
-- [SkiaSharp](https://github.com/mono/SkiaSharp) for rendering
-- [Ical.Net](https://github.com/rianjs/ical.net) for calendar parsing
-- Win32 API (UpdateLayeredWindow, DWM, hooks, Core Audio)
-- Windows Runtime APIs (GSMTC, MediaCapture, UserNotificationListener)
+| `Model.cs` / `Settings.cs` | Shared state, saved settings and translations |
+| `Services/` | Media, volume and brightness, timer, calendar, clipboard, system stats, weather, battery, connectivity, notifications, camera, updates |
+| `Snapshot.cs` / `Demo.cs` | Screenshot, benchmark and demo tooling |
+| `installer/` | Inno Setup script |
 
 ## 📄 License
 
-Distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
+MIT. See [`LICENSE`](LICENSE).

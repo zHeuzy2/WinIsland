@@ -186,7 +186,7 @@ internal static class Snapshot
         Console.WriteLine("Snapshots written to " + Path.GetFullPath(outDir));
     }
 
-    private static AppState BuildState()
+    internal static AppState BuildState()
     {
         var s = new AppState();
         s.Settings = new AppSettings { SettingsVersion = AppSettings.CurrentVersion };
@@ -257,7 +257,7 @@ internal static class Snapshot
         return s;
     }
 
-    private sealed class NoopActions : IIslandActions
+    internal sealed class NoopActions : IIslandActions
     {
         public void MediaControl(string action) { }
         public void MediaSeek(float fraction) { }

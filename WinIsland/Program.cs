@@ -18,6 +18,11 @@ internal static class Program
             Snapshot.Bench();
             return;
         }
+        if (args.Length >= 4 && args[0] == "--demo")
+        {
+            Demo.Run(args[1], args[2], args[3]);
+            return;
+        }
         if (args.Length >= 2 && args[0] == "--snapshot")
         {
             Snapshot.Run(args[1]);
