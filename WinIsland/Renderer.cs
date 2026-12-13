@@ -340,10 +340,12 @@ public sealed class Renderer
     /// <summary>Attached mode: solid black melting down from the screen edge.</summary>
     private void DrawBezelFade(SKRect rect, float shoulder)
     {
-        float h = Math.Max(shoulder, 14 * S) + 10 * S;
+        // Only a thin band right at the edge: enough to hide the seam with the
+        // bezel without a visible black strip over the content.
+        float h = Math.Min(shoulder, 14 * S) * 0.7f + 3 * S;
         using var p = new SKPaint();
         p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, rect.Top), new SKPoint(0, rect.Top + h),
-            new[] { SKColors.Black, SKColors.Black.WithAlpha(0) }, new[] { 0.35f, 1f }, SKShaderTileMode.Clamp);
+            new[] { SKColors.Black, SKColors.Black.WithAlpha(0) }, new[] { 0.15f, 1f }, SKShaderTileMode.Clamp);
         _c.DrawRect(new SKRect(rect.Left - shoulder * 2, rect.Top, rect.Right + shoulder * 2, rect.Top + h), p);
     }
 
