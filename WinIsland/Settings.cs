@@ -57,6 +57,27 @@ public sealed class AppSettings
     /// <summary>Theme accent (ARGB). Drives chips, music progress and accent text.</summary>
     public int AccentArgb { get; set; } = unchecked((int)0xFF0A84FF);
 
+    /// <summary>Tint the island with the dominant color of the current album art.</summary>
+    public bool UseArtColor { get; set; } = true;
+
+    /// <summary>Persist the clipboard history to disk (off = memory only).</summary>
+    public bool ClipboardPersist { get; set; } = false;
+
+    /// <summary>Secret iCal (.ics) address of the user's calendar. Empty = not configured.</summary>
+    public string CalendarUrl { get; set; } = "";
+
+    /// <summary>Show an island alert shortly before calendar events start.</summary>
+    public bool CalendarReminders { get; set; } = true;
+
+    /// <summary>
+    /// Schema version, used to migrate older settings files. Defaults to 0 so a
+    /// file written before versioning existed (no property) reads as version 0.
+    /// </summary>
+    public int SettingsVersion { get; set; }
+
+    [JsonIgnore]
+    public const int CurrentVersion = 2;
+
     /// <summary>
     /// Which toggleable tabs show in the nav, in display order. Settings is
     /// always shown (so the user can never lock themselves out) and is not
@@ -64,7 +85,8 @@ public sealed class AppSettings
     /// </summary>
     public List<ViewKind> EnabledTabs { get; set; } = new()
     {
-        ViewKind.Music, ViewKind.Timer, ViewKind.Camera, ViewKind.Tasks,
+        ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Camera,
     };
 
     /// <summary>Checklist items shown in the Tasks tab.</summary>
@@ -86,7 +108,8 @@ public sealed class AppSettings
     [JsonIgnore]
     public static readonly ViewKind[] ToggleableTabs =
     {
-        ViewKind.Music, ViewKind.Timer, ViewKind.Camera, ViewKind.Tasks,
+        ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Camera,
     };
 
     [JsonIgnore]
@@ -109,11 +132,30 @@ public sealed class AppSettings
             if (File.Exists(FilePath))
             {
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Opts);
-                if (s != null) return s;
+                if (s != null) { s.Migrate(); return s; }
             }
         }
         catch { /* fall back to defaults */ }
-        return new AppSettings();
+        return new AppSettings { SettingsVersion = CurrentVersion };
+    }
+
+    /// <summary>
+    /// Upgrades a settings file written by an older version. Files without a
+    /// SettingsVersion deserialize it as 0 because the property is absent.
+    /// </summary>
+    private void Migrate()
+    {
+        if (SettingsVersion >= CurrentVersion) return;
+        if (SettingsVersion < 2)
+        {
+            // v2 added the Agenda, Monitor and Clipboard tabs: show them once.
+            foreach (var v in new[] { ViewKind.Agenda, ViewKind.Monitor, ViewKind.Clipboard })
+                if (!EnabledTabs.Contains(v)) EnabledTabs.Add(v);
+            EnabledTabs.Sort((x, y) =>
+                Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
+        }
+        SettingsVersion = CurrentVersion;
+        Save();
     }
 
     public void Save()
@@ -148,6 +190,45 @@ public static class Loc
         ["tab.camera"] = "Câmera",
         ["tab.tasks"] = "Tarefas",
         ["tab.settings"] = "Ajustes",
+        ["tab.agenda"] = "Agenda",
+        ["tab.monitor"] = "Sistema",
+        ["tab.clipboard"] = "Copiados",
+        ["section.appearance"] = "Aparência",
+        ["section.behavior"] = "Comportamento",
+        ["section.tabs"] = "Abas visíveis",
+        ["section.alerts"] = "Alertas do sistema",
+        ["section.calendar"] = "Calendário",
+        ["section.clipboard"] = "Área de transferência",
+        ["settings.artcolor"] = "Cor da capa do álbum",
+        ["settings.clippersist"] = "Salvar histórico no disco",
+        ["settings.cal.connected"] = "Google Agenda conectado",
+        ["settings.cal.paste"] = "Colar link iCal copiado",
+        ["settings.cal.remove"] = "Desconectar",
+        ["settings.cal.reminders"] = "Lembrete 10 min antes",
+        ["settings.cal.help"] = "Google Agenda › Configurações › Endereço secreto no formato iCal",
+        ["settings.cal.invalid"] = "Copie um link .ics válido primeiro",
+        ["settings.cal.saved"] = "Calendário conectado",
+        ["monitor.cpu"] = "CPU",
+        ["monitor.ram"] = "Memória",
+        ["monitor.net"] = "Rede",
+        ["clip.empty"] = "Copie um texto para ele aparecer aqui",
+        ["clip.clear"] = "Limpar",
+        ["clip.copied"] = "Copiado",
+        ["clip.memory"] = "Só na memória",
+        ["clip.disk"] = "Salvo no disco",
+        ["agenda.notconfigured"] = "Conecte seu Google Agenda em Ajustes",
+        ["agenda.loading"] = "Sincronizando…",
+        ["agenda.error"] = "Não foi possível carregar o calendário",
+        ["agenda.empty"] = "Nenhum evento nos próximos dias",
+        ["agenda.now"] = "Agora",
+        ["agenda.allday"] = "Dia todo",
+        ["agenda.in"] = "em {0}",
+        ["agenda.reminder"] = "Começa em {0} min",
+        ["agenda.starting"] = "Começando agora",
+        ["ago.now"] = "agora",
+        ["ago.min"] = "há {0} min",
+        ["ago.hour"] = "há {0} h",
+        ["ago.day"] = "há {0} d",
         ["music.nothing"] = "Nada tocando agora",
         ["timer.start"] = "Iniciar",
         ["timer.pause"] = "Pausar",
@@ -227,6 +308,45 @@ public static class Loc
         ["tab.camera"] = "Camera",
         ["tab.tasks"] = "Tasks",
         ["tab.settings"] = "Settings",
+        ["tab.agenda"] = "Agenda",
+        ["tab.monitor"] = "System",
+        ["tab.clipboard"] = "Clipboard",
+        ["section.appearance"] = "Appearance",
+        ["section.behavior"] = "Behavior",
+        ["section.tabs"] = "Visible tabs",
+        ["section.alerts"] = "System alerts",
+        ["section.calendar"] = "Calendar",
+        ["section.clipboard"] = "Clipboard",
+        ["settings.artcolor"] = "Album art color",
+        ["settings.clippersist"] = "Save history to disk",
+        ["settings.cal.connected"] = "Google Calendar connected",
+        ["settings.cal.paste"] = "Paste copied iCal link",
+        ["settings.cal.remove"] = "Disconnect",
+        ["settings.cal.reminders"] = "Remind 10 min before",
+        ["settings.cal.help"] = "Google Calendar › Settings › Secret address in iCal format",
+        ["settings.cal.invalid"] = "Copy a valid .ics link first",
+        ["settings.cal.saved"] = "Calendar connected",
+        ["monitor.cpu"] = "CPU",
+        ["monitor.ram"] = "Memory",
+        ["monitor.net"] = "Network",
+        ["clip.empty"] = "Copy some text and it shows up here",
+        ["clip.clear"] = "Clear",
+        ["clip.copied"] = "Copied",
+        ["clip.memory"] = "Memory only",
+        ["clip.disk"] = "Saved to disk",
+        ["agenda.notconfigured"] = "Connect your Google Calendar in Settings",
+        ["agenda.loading"] = "Syncing…",
+        ["agenda.error"] = "Couldn't load the calendar",
+        ["agenda.empty"] = "No events in the next few days",
+        ["agenda.now"] = "Now",
+        ["agenda.allday"] = "All day",
+        ["agenda.in"] = "in {0}",
+        ["agenda.reminder"] = "Starts in {0} min",
+        ["agenda.starting"] = "Starting now",
+        ["ago.now"] = "now",
+        ["ago.min"] = "{0} min ago",
+        ["ago.hour"] = "{0} h ago",
+        ["ago.day"] = "{0} d ago",
         ["music.nothing"] = "Nothing playing",
         ["timer.start"] = "Start",
         ["timer.pause"] = "Pause",

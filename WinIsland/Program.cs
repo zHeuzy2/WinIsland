@@ -9,15 +9,24 @@ namespace WinIsland;
 internal static class Program
 {
     [STAThread]
-    private static void Main() => new IslandApp().Run();
+    private static void Main(string[] args)
+    {
+        // Dev aid: `WinIsland.exe --snapshot <dir>` renders every view to PNGs
+        // offscreen (no window) so design changes can be reviewed quickly.
+        if (args.Length >= 2 && args[0] == "--snapshot")
+        {
+            Snapshot.Run(args[1]);
+            return;
+        }
+        new IslandApp().Run();
+    }
 }
 
 internal sealed class IslandApp : IIslandActions
 {
-    // Logical layout
-    private const float WinW = 520, WinH = 320;
-    private const float TopMargin = 14;
-    private const float CompactH = 42, AlertW = 300, AlertH = 58;
+    // Logical layout lives in Layout.cs (shared with the renderer).
+    private const float WinW = Layout.WinW, WinH = Layout.WinH;
+    private const float TopMargin = Layout.TopMargin;
 
     private IntPtr _hwnd, _memDC, _dib, _bits;
     private SKSurface? _surface;
@@ -35,6 +44,9 @@ internal sealed class IslandApp : IIslandActions
     private BatteryService _battery = null!;
     private ConnectivityService _connectivity = null!;
     private WeatherService _weather = null!;
+    private MonitorService _monitor = null!;
+    private CalendarService _calendar = null!;
+    private bool _clipListener;
 
     // GitHub update state. _pendingUpdate is set from a background task and read
     // on the UI thread when building the tray menu; _updating guards against
@@ -134,6 +146,9 @@ internal sealed class IslandApp : IIslandActions
         _battery = new BatteryService(_state, notify);
         _connectivity = new ConnectivityService(_state, notify);
         _weather = new WeatherService(_state, notify);
+        _monitor = new MonitorService(_state);
+        _calendar = new CalendarService(_state, notify);
+        _state.Clipboard.SetPersist(_state.Settings.ClipboardPersist);
 
         BuildSurface();
         ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
@@ -146,6 +161,11 @@ internal sealed class IslandApp : IIslandActions
         _battery.Start();
         _connectivity.Start();
         _weather.Start();
+        _monitor.Start();
+        _calendar.Start();
+
+        // Clipboard history: the OS posts WM_CLIPBOARDUPDATE on every change.
+        _clipListener = AddClipboardFormatListener(_hwnd);
 
         // Keep the Run-key registration in sync with the persisted preference
         // (e.g. if the exe moved since last launch).
@@ -359,30 +379,21 @@ internal sealed class IslandApp : IIslandActions
     private (float w, float h) TargetSize()
     {
         bool expanded = _state.IsExpanded(_state.Settings.ExpandMode);
-        if (expanded || _state.Composer.Active)
+        if (expanded)
         {
-            if (_state.Composer.Active) return (360 * _scale, 300 * _scale);
-            return _state.View switch
-            {
-                ViewKind.Timer => (330 * _scale, 190 * _scale),
-                ViewKind.Camera => (360 * _scale, 236 * _scale),
-                ViewKind.Music => (360 * _scale, 172 * _scale),
-                ViewKind.Tasks => (340 * _scale, 250 * _scale),
-                ViewKind.Settings => (360 * _scale, 316 * _scale),
-                _ => (360 * _scale, 150 * _scale),
-            };
+            var (ew, eh) = Layout.Expanded(_state);
+            return (ew * _scale, eh * _scale);
         }
-        if (_state.GetActiveAlert() != null) return (AlertW * _scale, AlertH * _scale);
 
-        bool hasMusic = _state.Media.HasSession && !string.IsNullOrEmpty(_state.Media.Title);
-        float w = (_state.TimerRunning, hasMusic) switch
+        var (cw, ch) = Layout.Compact(_state);
+        // In click mode, swell slightly under the cursor to invite the click.
+        if (_state.Hovered && _state.Settings.ExpandMode == ExpandMode.Click
+            && _state.GetActiveAlert() == null)
         {
-            (true, true) => 265,   // music + running timer side by side
-            (true, false) => 150,  // timer only
-            (false, true) => 245,  // music only
-            _ => 130,              // idle clock
-        };
-        return (w * _scale, CompactH * _scale);
+            cw += 10;
+            ch += 3;
+        }
+        return (cw * _scale, ch * _scale);
     }
 
     private void RunLoop()
@@ -452,8 +463,9 @@ internal sealed class IslandApp : IIslandActions
             bool alertActive = _state.GetActiveAlert() != null;
             bool eqLive = _state.Media.IsPlaying && !expanded;
             bool cameraLive = expanded && _state.View == ViewKind.Camera;
-            bool pinToastActive = _state.PinToastActive;
-            bool live = anim || alertActive || expanded || eqLive || cameraLive || pinToastActive;
+            bool pinToastActive = _state.ToastActive;
+            bool live = anim || alertActive || expanded || eqLive || cameraLive || pinToastActive
+                || _renderer.IsAnimating;
 
             if (anim || _needsRender || live)
             {
@@ -479,20 +491,23 @@ internal sealed class IslandApp : IIslandActions
             }
 
             case WM_MOUSEMOVE:
-                // While dragging the seek bar, keep the bar following the cursor
+                _state.PointerInside = true;
+                _state.PointerX = LoWord(lParam);
+                _state.PointerY = HiWord(lParam);
+                _needsRender = true;
+
+                // While dragging a slider, keep it following the cursor
                 // (the window has mouse capture so moves arrive even outside it).
                 if (_drag != null)
                 {
                     _drag.OnDrag?.Invoke(Frac(_drag.Rect, LoWord(lParam)));
-                    _needsRender = true;
                     return IntPtr.Zero;
                 }
-                // Hover only drives expansion in Hover mode. We still track the
-                // hovered flag (cheap) but it has no effect on size in Click mode.
+                // Hover drives expansion in Hover mode, and the small "swell"
+                // affordance in Click mode.
                 if (!_state.Hovered)
                 {
                     _state.Hovered = true;
-                    if (_state.Settings.ExpandMode == ExpandMode.Hover) _needsRender = true;
                     var tme = new TRACKMOUSEEVENT
                     {
                         cbSize = (uint)Marshal.SizeOf<TRACKMOUSEEVENT>(),
@@ -503,29 +518,55 @@ internal sealed class IslandApp : IIslandActions
                 }
                 return IntPtr.Zero;
 
+            case WM_SETCURSOR:
+            {
+                if (LoWord(lParam) != HTCLIENT) break;
+                // Hand cursor over anything clickable.
+                bool overRegion = false;
+                if (_state.IsExpanded(_state.Settings.ExpandMode))
+                {
+                    float px = _state.PointerX, py = _state.PointerY;
+                    lock (_regions)
+                        foreach (var r in _regions)
+                            if (r.Rect.Contains(px, py)) { overRegion = true; break; }
+                }
+                else overRegion = _state.Settings.ExpandMode == ExpandMode.Click;
+                SetCursor(LoadCursor(IntPtr.Zero, overRegion ? IDC_HAND : IDC_ARROW));
+                return new IntPtr(1);
+            }
+
             case WM_MOUSELEAVE:
                 // Don't collapse the island mid-drag.
                 if (_drag != null) return IntPtr.Zero;
                 _state.Hovered = false;
+                _state.PointerInside = false;
+                _state.PointerDown = false;
                 _needsRender = true;
                 UpdateCamera();
                 return IntPtr.Zero;
 
             case WM_MOUSEWHEEL:
-                // Scroll the settings list when expanded on the Settings view.
-                if (_state.View == ViewKind.Settings
-                    && _state.IsExpanded(_state.Settings.ExpandMode))
+                // Scroll the list views when expanded.
+                if (Layout.IsScrollable(_state.View)
+                    && _state.IsExpanded(_state.Settings.ExpandMode)
+                    && !(_state.View == ViewKind.Tasks && _state.Composer.Active))
                 {
                     int delta = HiWord(wParam); // multiples of 120
-                    ScrollSettings(-delta / 120f * 32f * _scale);
-                    return IntPtr.Zero;
+                    ScrollView(_state.View, -delta / 120f * 48f * _scale);
                 }
+                return IntPtr.Zero;
+
+            case WM_CLIPBOARDUPDATE:
+                if (_state.Settings.EnabledTabs.Contains(ViewKind.Clipboard)
+                    && _state.Clipboard.CaptureFromClipboard(hWnd))
+                    _needsRender = true;
                 return IntPtr.Zero;
 
             case WM_LBUTTONDOWN:
             {
                 float lx = LoWord(lParam);
                 float ly = HiWord(lParam);
+                _state.PointerDown = true;
 
                 // Click mode: clicking the collapsed pill expands it. (This message
                 // only arrives when the cursor is over the pill, via WM_NCHITTEST.)
@@ -594,6 +635,8 @@ internal sealed class IslandApp : IIslandActions
 
             case WM_LBUTTONUP:
             {
+                _state.PointerDown = false;
+                _needsRender = true;
                 if (_drag != null)
                 {
                     var d = _drag;
@@ -627,6 +670,7 @@ internal sealed class IslandApp : IIslandActions
                 return IntPtr.Zero;
 
             case WM_DESTROY:
+                if (_clipListener) RemoveClipboardFormatListener(hWnd);
                 RemoveTrayIcon();
                 PostQuitMessage(0);
                 return IntPtr.Zero;
@@ -643,14 +687,14 @@ internal sealed class IslandApp : IIslandActions
         float cx = _pw / 2f;
         float top = TopMargin * _scale;
         var rect = new SKRect(cx - w / 2f, top, cx + w / 2f, top + h);
-        float radius = Math.Min(h / 2f, 30 * _scale);
 
         _pillL = rect.Left; _pillT = rect.Top; _pillR = rect.Right; _pillB = rect.Bottom;
 
-        lock (_regions) _regions.Clear();
+        var (cw, ch) = Layout.Compact(_state);
+        var (ew, eh) = Layout.Expanded(_state);
         var newRegions = new List<HitRegion>();
-        _renderer.Render(_surface.Canvas, rect, radius, _scale,
-            (float)_sExp.Value, newRegions, _winX, _winY, timeSec);
+        _renderer.Render(_surface.Canvas, rect, _scale, (float)_sExp.Value, newRegions, timeSec,
+            new SKSize(cw * _scale, ch * _scale), new SKSize(ew * _scale, eh * _scale));
         lock (_regions) { _regions.Clear(); _regions.AddRange(newRegions); }
 
         _surface.Canvas.Flush();
@@ -908,14 +952,100 @@ internal sealed class IslandApp : IIslandActions
         // next collapse trigger (mouse leave / click outside).
         if (_state.Pinned) _state.ClickExpanded = true;
         // Brief floating toast confirming the new state.
-        _state.ShowPinToast(_state.Pinned, 1400);
+        _state.ShowToast("\uE718", Loc.T(_state.Pinned ? "pin.toast.on" : "pin.toast.off"));
         _needsRender = true;
     }
 
-    public void ScrollSettings(float delta)
+    public void ScrollView(ViewKind view, float delta)
     {
-        float max = _renderer.SettingsMaxScroll;
-        _state.SettingsScroll = Math.Clamp(_state.SettingsScroll + delta, 0f, max);
+        float max = _renderer.MaxScroll(view);
+        int i = (int)view;
+        _state.Scroll[i] = Math.Clamp(_state.Scroll[i] + delta, 0f, max);
+        _needsRender = true;
+    }
+
+    // ---- volume ----
+    public void VolumePreview(float level)
+    {
+        _state.VolumeDragging = true;
+        _state.VolumeDragValue = level;
+        _hud.SetVolume(level);
+        _needsRender = true;
+    }
+
+    public void VolumeCommit(float level)
+    {
+        _state.VolumeDragging = false;
+        _state.Volume = level;
+        if (level > 0.001f) _state.Muted = false;
+        _hud.SetVolume(level);
+        _needsRender = true;
+    }
+
+    public void ToggleMute()
+    {
+        _state.Muted = !_state.Muted;
+        _hud.ToggleMute();
+        _needsRender = true;
+    }
+
+    // ---- appearance / clipboard / calendar settings ----
+    public void SetUseArtColor(bool enabled)
+    {
+        _state.Settings.UseArtColor = enabled;
+        _state.Settings.Save();
+        _needsRender = true;
+    }
+
+    public void SetClipboardPersist(bool enabled)
+    {
+        _state.Settings.ClipboardPersist = enabled;
+        _state.Settings.Save();
+        _state.Clipboard.SetPersist(enabled);
+        _needsRender = true;
+    }
+
+    public void CopyClip(int index)
+    {
+        var items = _state.Clipboard.Items;
+        if (index < 0 || index >= items.Count) return;
+        if (ClipboardHistory.WriteToClipboard(_hwnd, items[index].Text))
+            _state.ShowToast("\uE8C8", Loc.T("clip.copied"));
+        _needsRender = true;
+    }
+
+    public void RemoveClip(int index) { _state.Clipboard.Remove(index); _needsRender = true; }
+    public void ClearClips() { _state.Clipboard.Clear(); _state.Scroll[(int)ViewKind.Clipboard] = 0; _needsRender = true; }
+
+    public void PasteCalendarUrl()
+    {
+        string? url = CalendarService.NormalizeUrl(GetClipboardText());
+        if (url == null)
+        {
+            _state.ShowToast("\uE7BA", Loc.T("settings.cal.invalid"), 2200);
+        }
+        else
+        {
+            _state.Settings.CalendarUrl = url;
+            _state.Settings.Save();
+            _state.ShowToast("\uE787", Loc.T("settings.cal.saved"), 1800);
+            _calendar.RefreshNow();
+        }
+        _needsRender = true;
+    }
+
+    public void DisconnectCalendar()
+    {
+        _state.Settings.CalendarUrl = "";
+        _state.Settings.Save();
+        _calendar.RefreshNow();
+        _needsRender = true;
+    }
+
+    public void SetCalendarReminders(bool enabled)
+    {
+        _state.Settings.CalendarReminders = enabled;
+        _state.Settings.Save();
         _needsRender = true;
     }
 

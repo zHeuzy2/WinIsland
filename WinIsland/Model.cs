@@ -2,7 +2,7 @@ using SkiaSharp;
 
 namespace WinIsland;
 
-public enum ViewKind { Music, Timer, Camera, Tasks, Settings }
+public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Settings }
 
 public sealed class MediaSnapshot
 {
@@ -12,6 +12,9 @@ public sealed class MediaSnapshot
     public bool IsPlaying;
     public SKImage? Art;
     public string ArtKey = "";
+
+    /// <summary>Dominant vivid color extracted from the album art (null for grayscale/no art).</summary>
+    public SKColor? ArtColor;
 
     // Playback position (for the compact elapsed-time readout).
     public double PositionSec;
@@ -25,6 +28,49 @@ public sealed class WeatherSnapshot
     public double TempC;
     public int WeatherCode; // WMO weather interpretation code
     public string City = "";
+}
+
+/// <summary>System resource usage, published once per second by MonitorService.</summary>
+public sealed class MonitorSnapshot
+{
+    public bool HasData;
+    public float CpuPercent;
+    public float RamPercent;
+    public double RamUsedGb;
+    public double RamTotalGb;
+    public double NetDownBps; // bytes per second
+    public double NetUpBps;
+
+    // Oldest → newest samples (fixed length).
+    public float[] CpuHistory = Array.Empty<float>();
+    public float[] RamHistory = Array.Empty<float>();
+    public float[] DownHistory = Array.Empty<float>();
+    public float[] UpHistory = Array.Empty<float>();
+}
+
+public enum CalendarStatus { NotConfigured, Loading, Ok, Error }
+
+public sealed class CalendarEvent
+{
+    public string Title = "";
+    public string Location = "";
+    public DateTime Start; // local time
+    public DateTime End;   // local time
+    public bool AllDay;
+
+    public bool IsOngoing(DateTime now) => Start <= now && End > now;
+}
+
+public sealed class CalendarSnapshot
+{
+    public CalendarStatus Status = CalendarStatus.NotConfigured;
+    public string? Error;
+    public DateTime LastSync;
+    public List<CalendarEvent> Events = new(); // upcoming/ongoing, sorted by start
+
+    /// <summary>The next timed (non all-day) event that hasn't ended yet.</summary>
+    public CalendarEvent? NextTimed(DateTime now) =>
+        Events.FirstOrDefault(e => !e.AllDay && e.End > now);
 }
 
 public sealed class AlertInfo
@@ -47,6 +93,8 @@ public sealed class AppState
 {
     public volatile MediaSnapshot Media = new();
     public volatile WeatherSnapshot Weather = new();
+    public volatile MonitorSnapshot Monitor = new();
+    public volatile CalendarSnapshot Calendar = new();
 
     // Interaction
     public volatile bool Hovered;
@@ -54,23 +102,37 @@ public sealed class AppState
     public volatile bool ClickExpanded; // used when ExpandMode == Click
     public ViewKind View = ViewKind.Music;
 
-    // Transient "pinned mode" toast shown over the expanded panel after toggling
-    // the pin via double-click. PinToastExpiryTicks == 0 means no toast.
-    public long PinToastExpiryTicks;
-    public bool PinToastPinned; // which message: true = pinned, false = unpinned
+    // Pointer position in window-local physical pixels (UI thread only). Drives
+    // hover/press feedback in the renderer.
+    public bool PointerInside;
+    public float PointerX, PointerY;
+    public bool PointerDown;
 
-    public bool PinToastActive =>
-        PinToastExpiryTicks != 0 && DateTime.UtcNow.Ticks <= PinToastExpiryTicks;
+    // System output volume (0..1, -1 = unknown), polled by SystemHudService.
+    public volatile float Volume = -1f;
+    public volatile bool Muted;
 
-    /// <summary>Schedules the pin toast to show for the given duration.</summary>
-    public void ShowPinToast(bool pinned, int durationMs)
+    // Transient toast chip shown over the expanded panel (pin mode, "copied", …).
+    // ToastExpiryTicks == 0 means no toast.
+    public long ToastExpiryTicks;
+    public int ToastDurationMs = 1400;
+    public string ToastIcon = "";
+    public string ToastText = "";
+
+    public bool ToastActive =>
+        ToastExpiryTicks != 0 && DateTime.UtcNow.Ticks <= ToastExpiryTicks;
+
+    /// <summary>Schedules a toast chip for the given duration.</summary>
+    public void ShowToast(string icon, string text, int durationMs = 1400)
     {
-        PinToastPinned = pinned;
-        PinToastExpiryTicks = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(durationMs).Ticks;
+        ToastIcon = icon;
+        ToastText = text;
+        ToastDurationMs = durationMs;
+        ToastExpiryTicks = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(durationMs).Ticks;
     }
 
-    // Settings panel scroll offset (in logical pixels, applied as canvas translate).
-    public float SettingsScroll;
+    /// <summary>Per-view scroll offsets (logical px), indexed by (int)ViewKind.</summary>
+    public readonly float[] Scroll = new float[Enum.GetValues<ViewKind>().Length];
 
     /// <summary>
     /// Whether the island body should be expanded, taking into account the
@@ -86,6 +148,9 @@ public sealed class AppState
     // is mutated on the UI thread only.
     public readonly Composer Composer = new();
 
+    // Clipboard history (UI thread only).
+    public readonly Services.ClipboardHistory Clipboard = new();
+
     // Media seek interaction (driven on the UI thread). While the user is
     // dragging/clicking the progress bar, the bar follows the cursor instead of
     // the reported playback position. MediaSeekStickyTicks keeps the preview
@@ -94,6 +159,11 @@ public sealed class AppState
     public volatile bool MediaSeeking;
     public double MediaSeekFraction;
     public long MediaSeekStickyTicks;
+
+    // Volume slider drag (UI thread). While dragging, the slider shows this
+    // value instead of the polled one.
+    public bool VolumeDragging;
+    public float VolumeDragValue;
 
     // Timer (updated on timer thread)
     public volatile bool TimerRunning;

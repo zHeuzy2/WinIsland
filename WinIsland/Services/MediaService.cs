@@ -16,6 +16,7 @@ public sealed class MediaService
 
     private string _lastArtKey = "";
     private SKImage? _lastArt;
+    private SKColor? _lastArtColor;
 
     public MediaService(AppState state, Action notify)
     {
@@ -80,6 +81,7 @@ public sealed class MediaService
                 if (snap.ArtKey == _lastArtKey && _lastArt != null)
                 {
                     snap.Art = _lastArt;
+                    snap.ArtColor = _lastArtColor;
                 }
                 else
                 {
@@ -88,7 +90,9 @@ public sealed class MediaService
                     {
                         // New artwork is ready: swap and cache it.
                         snap.Art = art;
+                        snap.ArtColor = ExtractVividColor(art);
                         _lastArt = art;
+                        _lastArtColor = snap.ArtColor;
                         _lastArtKey = snap.ArtKey;
                     }
                     else
@@ -98,6 +102,7 @@ public sealed class MediaService
                         // default placeholder) and retry on the next poll by not
                         // committing the new key to the cache.
                         snap.Art = _lastArt;
+                        snap.ArtColor = _lastArtColor;
                     }
                 }
             }
@@ -116,7 +121,7 @@ public sealed class MediaService
                 Icon = "\uE8D6", // music
                 Title = snap.Title,
                 Subtitle = snap.Artist,
-                Accent = new SKColor(10, 132, 255),
+                Accent = snap.ArtColor ?? (SKColor)(uint)_state.Settings.AccentArgb,
                 Image = snap.Art, // show album art when available
             }, 4200);
         }
@@ -141,6 +146,60 @@ public sealed class MediaService
             reader.ReadBytes(bytes);
 
             return SKImage.FromEncodedData(bytes);
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Picks the dominant vivid color of an image: pixels are bucketed by hue,
+    /// weighted by saturation and brightness, and the heaviest bucket's average
+    /// is returned, lifted so it reads well on the black island. Returns null for
+    /// mostly grayscale artwork.
+    /// </summary>
+    internal static SKColor? ExtractVividColor(SKImage img)
+    {
+        try
+        {
+            const int N = 24, Bins = 12;
+            using var bmp = new SKBitmap(new SKImageInfo(N, N, SKColorType.Rgba8888, SKAlphaType.Premul));
+            if (!img.ScalePixels(bmp.PeekPixels(), SKFilterQuality.Low)) return null;
+
+            var weight = new double[Bins];
+            var sumR = new double[Bins];
+            var sumG = new double[Bins];
+            var sumB = new double[Bins];
+            double total = 0;
+
+            for (int y = 0; y < N; y++)
+            for (int x = 0; x < N; x++)
+            {
+                var c = bmp.GetPixel(x, y);
+                c.ToHsv(out float h, out float s, out float v);
+                s /= 100f; v /= 100f;
+                if (v < 0.18f || s < 0.22f) continue; // skip near-black / grayish
+                double w = s * s * v;
+                int bin = (int)(h / 360f * Bins) % Bins;
+                weight[bin] += w;
+                sumR[bin] += c.Red * w;
+                sumG[bin] += c.Green * w;
+                sumB[bin] += c.Blue * w;
+                total += w;
+            }
+
+            if (total < 2.0) return null; // essentially monochrome artwork
+
+            int best = 0;
+            for (int i = 1; i < Bins; i++) if (weight[i] > weight[best]) best = i;
+            var avg = new SKColor(
+                (byte)(sumR[best] / weight[best]),
+                (byte)(sumG[best] / weight[best]),
+                (byte)(sumB[best] / weight[best]));
+
+            // Normalize: keep the hue, guarantee enough saturation and brightness.
+            avg.ToHsv(out float hh, out float ss, out float vv);
+            ss = Math.Clamp(ss, 45f, 85f);
+            vv = Math.Clamp(vv, 80f, 100f);
+            return SKColor.FromHsv(hh, ss, vv);
         }
         catch { return null; }
     }

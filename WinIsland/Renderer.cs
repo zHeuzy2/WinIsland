@@ -6,14 +6,13 @@ namespace WinIsland;
 
 public sealed class HitRegion
 {
+    /// <summary>Window-space rect (physical pixels), already mapped through the canvas transform.</summary>
     public SKRect Rect;
     public Action OnClick = () => { };
 
-    // Optional drag support (e.g. the media seek bar). When OnDrag is set the
-    // region becomes draggable: OnDrag fires on press and while the cursor moves
-    // (live preview), OnDragCommit fires once the button is released (commit).
-    // The float passed is the horizontal cursor position as a 0..1 fraction
-    // within Rect.
+    // Optional drag support (seek bar, volume). OnDrag fires on press and while
+    // the cursor moves (live preview); OnDragCommit fires once on release. The
+    // float is the horizontal cursor position as a 0..1 fraction within Rect.
     public Action<float>? OnDrag;
     public Action<float>? OnDragCommit;
 }
@@ -23,6 +22,9 @@ public interface IIslandActions
     void MediaControl(string action);
     void MediaSeek(float fraction);
     void MediaSeekPreview(float fraction);
+    void VolumePreview(float level);
+    void VolumeCommit(float level);
+    void ToggleMute();
     void SelectView(ViewKind view);
     void TimerToggle();
     void TimerReset();
@@ -49,464 +51,575 @@ public interface IIslandActions
     void SetStartWithWindows(bool enabled);
     void ToggleAlert(AlertKind kind);
     void TogglePin();
-    void ScrollSettings(float delta);
+    void SetUseArtColor(bool enabled);
+    void SetClipboardPersist(bool enabled);
+    void CopyClip(int index);
+    void RemoveClip(int index);
+    void ClearClips();
+    void PasteCalendarUrl();
+    void DisconnectCalendar();
+    void SetCalendarReminders(bool enabled);
 }
 
-/// <summary>Draws the whole island with SkiaSharp based on AppState.</summary>
+/// <summary>
+/// Draws the whole island with SkiaSharp based on AppState.
+///
+/// Every frame the pill body is drawn at its current (spring-animated) size,
+/// then the compact and expanded contents are laid out at their *final* sizes
+/// and scaled/blurred/faded into the body, which is what makes the transition
+/// read as one shape morphing instead of two layers cross-fading. Hit regions
+/// are mapped through the active canvas transform, so they stay exact while the
+/// content is scaled or scrolled.
+/// </summary>
 public sealed class Renderer
 {
     private readonly AppState _state;
-    private readonly IIslandActions _actions;
+    private readonly IIslandActions _act;
 
-    private readonly SKTypeface _text;
-    private readonly SKTypeface _textBold;
+    private readonly SKTypeface _display;     // headings & numbers
+    private readonly SKTypeface _displayBold;
+    private readonly SKTypeface _text;        // body copy
+    private readonly SKTypeface _textSemi;
     private readonly SKTypeface _icons;
 
-    // Wall-clock seconds from the render loop, used to blink the composer caret.
-    private double _caretClock;
+    // ---- per-frame context ----
+    private SKCanvas _c = null!;
+    private List<HitRegion> _regions = null!;
+    private float S = 1f;              // DPI scale
+    private bool _interactive;
+    private double _time;
+    private float _dt = 1 / 60f;
+    private SKRect? _regionClip;       // local-space band outside which regions are dropped
 
-    // Largest settings scroll offset (logical px); recomputed each render so the
-    // wheel handler and the renderer clamp the offset consistently.
-    private float _settingsMaxScroll;
-    public float SettingsMaxScroll => _settingsMaxScroll;
+    // ---- animation state ----
+    private readonly Dictionary<string, float> _anim = new();
+    private readonly HashSet<string> _touched = new();
+    private bool _animating;
+    private ViewKind _lastView;
+    private double _viewChangedAt = -10;
 
-    // When set, AddRegion drops hit regions whose center falls outside this band
-    // (used so scrolled-off settings rows aren't clickable).
-    private SKRect? _regionClip;
+    private readonly float[] _maxScroll = new float[Enum.GetValues<ViewKind>().Length];
+
+    /// <summary>True while any eased value is still moving (the loop keeps rendering).</summary>
+    public bool IsAnimating => _animating;
+
+    public float MaxScroll(ViewKind v) => _maxScroll[(int)v];
+
+    // ---- palette ----
+    private static readonly SKColor Fg = new(245, 245, 247);
+    private static readonly SKColor Fg2 = new(255, 255, 255, 158);
+    private static readonly SKColor Fg3 = new(255, 255, 255, 97);
+    private static readonly SKColor Surface = new(255, 255, 255, 15);
+    private static readonly SKColor Hairline = new(255, 255, 255, 18);
+    private static readonly SKColor Danger = new(255, 69, 58);
+    private static SKColor White(float a) => new(255, 255, 255, (byte)(Math.Clamp(a, 0f, 1f) * 255));
+
+    private SKColor Accent => (SKColor)(uint)_state.Settings.AccentArgb;
+    private SKColor _theme;            // accent or album-art color (eased)
+    private float _glow;               // 0..1 strength of the album-art ambience
 
     public Renderer(AppState state, IIslandActions actions)
     {
         _state = state;
-        _actions = actions;
-        _text = SKTypeface.FromFamilyName("Segoe UI", SKFontStyleWeight.SemiBold,
-            SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
-        _textBold = SKTypeface.FromFamilyName("Segoe UI", SKFontStyleWeight.Bold,
-            SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
-        // Load the icon font directly from file: FromFamilyName silently falls
-        // back to a default (no glyphs) when the family is missing, which is why
-        // icons showed as boxes. Segoe Fluent Icons (Win11) → MDL2 (Win10).
+        _act = actions;
+        _display = LoadFont("Segoe UI Variable Display", SKFontStyleWeight.SemiBold);
+        _displayBold = LoadFont("Segoe UI Variable Display", SKFontStyleWeight.Bold);
+        _text = LoadFont("Segoe UI Variable Text", SKFontStyleWeight.Normal);
+        _textSemi = LoadFont("Segoe UI Variable Text", SKFontStyleWeight.SemiBold);
+        // Load the icon font from file: FromFamilyName silently falls back to a
+        // glyph-less default when the family is missing. Fluent (Win11) → MDL2 (Win10).
         _icons = SKTypeface.FromFile(@"C:\Windows\Fonts\SegoeIcons.ttf")
             ?? SKTypeface.FromFile(@"C:\Windows\Fonts\segmdl2.ttf")
             ?? SKTypeface.Default;
+        _theme = Accent;
     }
 
-    // ---- text helpers ----
-    private void Text(SKCanvas c, string s, float x, float y, SKTypeface tf, float size,
-        SKColor color, SKTextAlign align = SKTextAlign.Left)
+    /// <summary>Segoe UI Variable (Win11) with a Segoe UI fallback (Win10).</summary>
+    private static SKTypeface LoadFont(string family, SKFontStyleWeight weight)
     {
-        using var p = new SKPaint
-        {
-            IsAntialias = true,
-            Color = color,
-            Typeface = tf,
-            TextSize = size,
-            TextAlign = align,
-            SubpixelText = true,
-        };
-        c.DrawText(s, x, y, p);
+        var tf = SKTypeface.FromFamilyName(family, weight, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright);
+        if (tf != null && tf.FamilyName.StartsWith("Segoe UI Variable", StringComparison.OrdinalIgnoreCase))
+            return tf;
+        return SKTypeface.FromFamilyName("Segoe UI", weight, SKFontStyleWidth.Normal, SKFontStyleSlant.Upright)
+            ?? SKTypeface.Default;
     }
 
-    private float Measure(string s, SKTypeface tf, float size)
+    // =====================================================================
+    // Frame
+    // =====================================================================
+
+    public void Render(SKCanvas canvas, SKRect rect, float scale, float expandedness,
+        List<HitRegion> regions, double timeSec, SKSize compactSize, SKSize expandedSize)
     {
-        using var p = new SKPaint { Typeface = tf, TextSize = size };
-        return p.MeasureText(s);
-    }
+        _dt = (float)Math.Clamp(timeSec - _time, 0, 0.05);
+        if (_dt <= 0) _dt = 1 / 60f;
+        _time = timeSec;
+        _c = canvas;
+        _regions = regions;
+        S = scale;
+        _animating = false;
 
-    private static float Clamp01(float v) => v < 0 ? 0 : (v > 1 ? 1 : v);
-
-    /// <summary>User-chosen theme accent.</summary>
-    private SKColor Accent => (SKColor)(uint)_state.Settings.AccentArgb;
-
-    public void Render(SKCanvas canvas, SKRect rect, float radius, float scale,
-        float expandedness, List<HitRegion> regions, float winX, float winY, double timeSec)
-    {
-        _caretClock = timeSec;
         canvas.Clear(SKColors.Transparent);
-        DrawPill(canvas, rect, radius, scale);
+        UpdateTheme();
 
-        float t = expandedness;
-        float smallAlpha = Clamp01(1 - t * 2f);
-        float expAlpha = Clamp01((t - 0.5f) * 2f);
-
-        var alert = _state.GetActiveAlert();
-
-        if (smallAlpha > 0.01f)
+        if (_state.View != _lastView)
         {
-            if (alert != null) DrawAlert(canvas, rect, smallAlpha, alert, scale);
-            else DrawCompact(canvas, rect, smallAlpha, scale, radius, timeSec);
+            _lastView = _state.View;
+            _viewChangedAt = timeSec;
         }
 
-        if (expAlpha > 0.01f)
+        float e = Clamp01(expandedness);
+        float radius = Math.Min(rect.Height / 2f, (20 + 14 * e) * S);
+        DrawBody(rect, radius, e);
+
+        canvas.Save();
+        canvas.ClipRoundRect(new SKRoundRect(rect, radius, radius), SKClipOperation.Intersect, true);
+
+        // ---- compact contents: grow, blur and fade away as the pill opens ----
+        float ca = Clamp01(1f - e * 2.4f);
+        if (ca > 0.01f)
         {
-            DrawExpanded(canvas, rect, expAlpha, scale, regions, winX, winY, expAlpha > 0.6f);
+            var crect = new SKRect(rect.MidX - compactSize.Width / 2f, rect.Top,
+                rect.MidX + compactSize.Width / 2f, rect.Top + compactSize.Height);
+            float s = Math.Clamp(rect.Width / compactSize.Width, 0.6f, 1.7f);
+            _interactive = false;
+            BeginLayer(ca, e * 7 * S);
+            canvas.Translate(rect.MidX, rect.Top);
+            canvas.Scale(s);
+            canvas.Translate(-rect.MidX, -rect.Top);
+            var alert = _state.GetActiveAlert();
+            if (alert != null) DrawAlert(crect, alert);
+            else DrawCompact(crect);
+            canvas.Restore();
+        }
+
+        // ---- expanded contents: laid out at final size, scaled into the body ----
+        float ea = Clamp01((e - 0.3f) / 0.6f);
+        if (ea > 0.01f)
+        {
+            float navH = Layout.NavH * S;
+            var erect = new SKRect(rect.MidX - expandedSize.Width / 2f, rect.Top,
+                rect.MidX + expandedSize.Width / 2f, rect.Top + expandedSize.Height);
+            var body = new SKRect(erect.Left, erect.Top, erect.Right, erect.Bottom - navH);
+            float s = Math.Clamp(rect.Width / expandedSize.Width, 0.4f, 1.08f);
+            _interactive = e > 0.9f;
+
+            // Quick fade + lift when switching tabs.
+            float vf = EaseOut(Clamp01((float)((timeSec - _viewChangedAt) / 0.24)));
+            if (vf < 1f) _animating = true;
+
+            canvas.Save();
+            canvas.ClipRect(new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom - navH));
+            BeginLayer(ea * (0.25f + 0.75f * vf), (1 - ea) * 9 * S);
+            canvas.Translate(rect.MidX, rect.Top + (1 - vf) * 8 * S);
+            canvas.Scale(s);
+            canvas.Translate(-rect.MidX, -rect.Top);
+            DrawView(body);
+            canvas.Restore();
+            canvas.Restore();
+
+            // The tab bar tracks the live pill bottom, so it never gets clipped
+            // while the panel resizes between tabs.
+            BeginLayer(ea, 0);
+            DrawNav(new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
+            canvas.Restore();
+        }
+
+        canvas.Restore(); // pill clip
+
+        DrawToast(rect);
+        PruneAnimations();
+    }
+
+    private void DrawView(SKRect b)
+    {
+        switch (_state.View)
+        {
+            case ViewKind.Music: DrawMusic(b); break;
+            case ViewKind.Timer: DrawTimer(b); break;
+            case ViewKind.Camera: DrawCamera(b); break;
+            case ViewKind.Tasks: DrawTasks(b); break;
+            case ViewKind.Agenda: DrawAgenda(b); break;
+            case ViewKind.Monitor: DrawMonitor(b); break;
+            case ViewKind.Clipboard: DrawClipboard(b); break;
+            case ViewKind.Settings: DrawSettings(b); break;
         }
     }
 
-    private void DrawPill(SKCanvas canvas, SKRect rect, float radius, float scale)
+    // =====================================================================
+    // Body, theme and glow
+    // =====================================================================
+
+    private void UpdateTheme()
     {
+        var media = _state.Media;
+        SKColor target = Accent;
+        float glow = 0f;
+        if (_state.Settings.UseArtColor && media.HasSession && !string.IsNullOrEmpty(media.Title)
+            && media.ArtColor is { } art)
+        {
+            target = art;
+            glow = media.IsPlaying ? 1f : 0.5f;
+        }
+        float r = Anim("theme.r", target.Red, 5);
+        float g = Anim("theme.g", target.Green, 5);
+        float bl = Anim("theme.b", target.Blue, 5);
+        _theme = new SKColor((byte)r, (byte)g, (byte)bl);
+        _glow = Anim("theme.glow", glow, 3);
+    }
+
+    private void DrawBody(SKRect rect, float radius, float e)
+    {
+        // Soft drop shadow.
         using (var shadow = new SKPaint
         {
             IsAntialias = true,
             Color = new SKColor(0, 0, 0, 150),
-            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 16 * scale),
+            MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, (10 + 8 * e) * S),
         })
         {
-            var sr = new SKRect(rect.Left, rect.Top + 6 * scale, rect.Right, rect.Bottom + 7 * scale);
-            canvas.DrawRoundRect(sr, radius, radius, shadow);
+            var sr = new SKRect(rect.Left + 4 * S, rect.Top + 6 * S, rect.Right - 4 * S, rect.Bottom + 8 * S);
+            _c.DrawRoundRect(sr, radius, radius, shadow);
         }
 
+        // Colored ambience bleeding out under the pill while music plays.
+        if (_glow > 0.01f)
+        {
+            using var g = new SKPaint
+            {
+                IsAntialias = true,
+                Color = _theme.WithAlpha((byte)(70 * _glow)),
+                MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 22 * S),
+            };
+            var gr = new SKRect(rect.Left + 14 * S, rect.Top + 10 * S, rect.Right - 14 * S, rect.Bottom + 10 * S);
+            _c.DrawRoundRect(gr, radius, radius, g);
+        }
+
+        // Near-black body with a very gentle vertical falloff.
         using (var body = new SKPaint { IsAntialias = true })
         {
             body.Shader = SKShader.CreateLinearGradient(
-                new SKPoint(rect.Left, rect.Top),
-                new SKPoint(rect.Left, rect.Bottom),
-                new[] { new SKColor(34, 34, 40, 252), new SKColor(14, 14, 18, 255) },
-                new float[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            canvas.DrawRoundRect(rect, radius, radius, body);
+                new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
+                new[] { new SKColor(16, 16, 19), new SKColor(4, 4, 6) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            _c.DrawRoundRect(rect, radius, radius, body);
         }
 
-        using (var rim = new SKPaint
+        // Album-art tint washing in from the artwork corner.
+        if (_glow > 0.01f)
         {
-            IsAntialias = true,
-            IsStroke = true,
-            StrokeWidth = 1 * scale,
-            Color = new SKColor(255, 255, 255, 36),
-        })
+            _c.Save();
+            _c.ClipRoundRect(new SKRoundRect(rect, radius, radius), SKClipOperation.Intersect, true);
+            using var tint = new SKPaint { IsAntialias = true };
+            var center = new SKPoint(rect.Left + Math.Min(rect.Width * 0.25f, 90 * S), rect.Top + 20 * S);
+            float rad = Math.Max(rect.Width, rect.Height) * 0.95f;
+            byte ta = (byte)((40 + 22 * e) * _glow);
+            tint.Shader = SKShader.CreateRadialGradient(center, rad,
+                new[] { _theme.WithAlpha(ta), _theme.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            _c.DrawRect(rect, tint);
+            _c.Restore();
+        }
+
+        // Hairline rim, a touch brighter on the top edge.
+        using (var rim = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1f * S })
         {
-            var inset = new SKRect(rect.Left + 0.5f, rect.Top + 0.5f, rect.Right - 0.5f, rect.Bottom - 0.5f);
-            canvas.DrawRoundRect(inset, radius, radius, rim);
+            rim.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(rect.Left, rect.Top), new SKPoint(rect.Left, rect.Bottom),
+                new[] { White(0.16f), White(0.05f) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            var inset = SKRect.Inflate(rect, -0.5f * S, -0.5f * S);
+            _c.DrawRoundRect(inset, radius - 0.5f * S, radius - 0.5f * S, rim);
         }
     }
 
-    // ---- Compact ----
-    private void DrawCompact(SKCanvas c, SKRect rect, float alpha, float scale, float radius, double timeSec)
+    // =====================================================================
+    // Compact pill
+    // =====================================================================
+
+    private void DrawCompact(SKRect r)
     {
-        byte a = (byte)(alpha * 255);
         var media = _state.Media;
-        float midY = rect.MidY;
         bool hasMusic = media.HasSession && !string.IsNullOrEmpty(media.Title);
 
-        // Timer running with no music: keep the centered timer readout.
-        if (_state.TimerRunning && !hasMusic)
+        if (hasMusic) { CompactMusic(r, media); return; }
+        if (_state.TimerRunning) { CompactTimer(r); return; }
+        var ev = Layout.UpcomingEvent(_state);
+        if (ev != null) { CompactEvent(r, ev); return; }
+        CompactIdle(r);
+    }
+
+    private void CompactMusic(SKRect r, MediaSnapshot media)
+    {
+        float midY = r.MidY;
+        float artSize = 26 * S;
+        float left = r.Left + 8 * S;
+
+        var ar = new SKRect(left, midY - artSize / 2, left + artSize, midY + artSize / 2);
+        if (media.Art != null) DrawRoundImage(media.Art, ar, 8 * S);
+        else
         {
-            var accent = (SKColor)(uint)_state.TimerAccentArgb;
-            accent = accent.WithAlpha(a);
-            string time = PomodoroTimer.Format(_state.TimerRemaining);
-            float iconW = Measure("\uE916", _icons, 15 * scale);
-            float tw = Measure(time, _textBold, 14 * scale);
-            float total = iconW + 8 * scale + tw;
-            float x = rect.MidX - total / 2f;
-            Text(c, "\uE916", x, midY + 5 * scale, _icons, 15 * scale, accent);
-            Text(c, time, x + iconW + 8 * scale, midY + 5 * scale, _textBold, 14 * scale,
-                new SKColor(245, 245, 247, a));
-            return;
+            RoundRect(ar, 8 * S, _theme.WithAlpha(50));
+            Icon("\uE8D6", ar.MidX, ar.MidY, 13 * S, _theme);
+        }
+        left = ar.Right + 10 * S;
+
+        float rightEdge = r.Right - 14 * S;
+        float blockW;
+        if (_state.TimerRunning)
+        {
+            var tc = (SKColor)(uint)_state.TimerAccentArgb;
+            string t = PomodoroTimer.Format(_state.TimerRemaining);
+            float tw = Measure(t, _display, 13 * S);
+            float ringR = 6.5f * S;
+            blockW = tw + ringR * 2 + 6 * S;
+            MiniRing(rightEdge - blockW + ringR, midY, ringR, TimerProgress(), tc);
+            Text(t, rightEdge, Base(midY, 13), _display, 13 * S, Fg, SKTextAlign.Right);
+        }
+        else
+        {
+            blockW = DrawBars(rightEdge, midY, media.IsPlaying);
         }
 
-        if (hasMusic)
+        float titleMax = rightEdge - blockW - 10 * S - left;
+        string title = Truncate(media.Title, _textSemi, 13 * S, Math.Max(40 * S, titleMax));
+        Text(title, left, Base(midY, 13), _textSemi, 13 * S, media.IsPlaying ? Fg : Fg2);
+
+        // Thin progress line tucked under the content.
+        if (media.DurationSec > 0)
         {
-            float pad = 15 * scale;
-            float artSize = 24 * scale;
-            float left = rect.Left + pad;
-
-            if (media.Art != null)
-            {
-                var ar = new SKRect(left, midY - artSize / 2, left + artSize, midY + artSize / 2);
-                DrawRoundImage(c, media.Art, ar, 6 * scale, a);
-                left += artSize + 9 * scale;
-            }
-            else
-            {
-                Text(c, "\uE8D6", left, midY + 5 * scale, _icons, 15 * scale, Accent.WithAlpha(a));
-                left += 22 * scale;
-            }
-
-            // Right-side readout: the running timer takes priority over the song's
-            // elapsed time so both music and timer stay visible at once.
-            float rightPad = 15 * scale;
-            float rightEdge = rect.Right - rightPad;
-            float rightSize = 12.5f * scale;
-            float rightBlockW;
-
-            if (_state.TimerRunning)
-            {
-                var accent = ((SKColor)(uint)_state.TimerAccentArgb).WithAlpha(a);
-                string t = PomodoroTimer.Format(_state.TimerRemaining);
-                float iconW = Measure("\uE916", _icons, 11.5f * scale);
-                float tw = Measure(t, _textBold, rightSize);
-                rightBlockW = iconW + 5 * scale + tw;
-                Text(c, "\uE916", rightEdge - rightBlockW, midY + 4.5f * scale, _icons, 11.5f * scale, accent);
-                Text(c, t, rightEdge, midY + 4.5f * scale, _textBold, rightSize,
-                    new SKColor(245, 245, 247, a), SKTextAlign.Right);
-            }
-            else
-            {
-                string t = PomodoroTimer.Format((int)ComputeElapsed(media));
-                rightBlockW = Measure(t, _textBold, rightSize);
-                Text(c, t, rightEdge, midY + 4.5f * scale, _textBold, rightSize,
-                    Accent.WithAlpha(a), SKTextAlign.Right);
-            }
-
-            float titleMax = (rightEdge - rightBlockW - 10 * scale) - left;
-            string title = Truncate(media.Title, _text, 13 * scale, Math.Max(40 * scale, titleMax));
-            Text(c, title, left, midY + 4.5f * scale, _text, 13 * scale, new SKColor(245, 245, 247, a));
-
-            // Thin progress line hugging the bottom edge (clipped to the rounded
-            // corners). Advances while playing, freezes when paused.
-            if (media.DurationSec > 0)
-            {
-                float prog = Clamp01((float)(ComputeElapsed(media) / media.DurationSec));
-                float bh = 2f * scale;
-                var barRect = new SKRect(rect.Left, rect.Bottom - bh, rect.Right, rect.Bottom);
-                c.Save();
-                c.ClipRoundRect(new SKRoundRect(rect, radius, radius), antialias: true);
-                using (var track = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.10f)) })
-                    c.DrawRect(barRect, track);
-                if (prog > 0)
-                {
-                    var fill = new SKRect(rect.Left, rect.Bottom - bh, rect.Left + rect.Width * prog, rect.Bottom);
-                    using var fp = new SKPaint { IsAntialias = true, Color = Accent.WithAlpha(a) };
-                    c.DrawRect(fill, fp);
-                }
-                c.Restore();
-            }
-            return;
+            float prog = Clamp01((float)(ComputeElapsed(media) / media.DurationSec));
+            float lx = ar.Right + 10 * S, rx = r.Right - 18 * S;
+            float y = r.Bottom - 4 * S;
+            RoundRect(new SKRect(lx, y - 1 * S, rx, y + 1 * S), 1 * S, White(0.09f));
+            if (prog > 0)
+                RoundRect(new SKRect(lx, y - 1 * S, lx + (rx - lx) * prog, y + 1 * S), 1 * S, _theme);
         }
+    }
 
-        // Idle: weather + clock (falls back to clock-only until weather loads).
+    /// <summary>Small animated level bars (Live-Activity style). Returns the block width.</summary>
+    private float DrawBars(float right, float midY, bool playing)
+    {
+        const int n = 4;
+        float bw = 2.6f * S, gap = 2.4f * S, maxH = 14 * S, minH = 3 * S;
+        float w = n * bw + (n - 1) * gap;
+        float x = right - w;
+        for (int i = 0; i < n; i++)
+        {
+            float target = playing
+                ? 0.35f + 0.65f * (0.5f + 0.5f * MathF.Sin((float)_time * (5.1f + i * 1.7f) + i * 1.3f))
+                : 0.18f;
+            float v = Anim("bars." + i, target, playing ? 22 : 8);
+            float h = minH + (maxH - minH) * v;
+            RoundRect(new SKRect(x, midY - h / 2, x + bw, midY + h / 2), bw / 2, _theme);
+            x += bw + gap;
+        }
+        return w;
+    }
+
+    private void CompactTimer(SKRect r)
+    {
+        var tc = (SKColor)(uint)_state.TimerAccentArgb;
+        string time = PomodoroTimer.Format(_state.TimerRemaining);
+        float ringR = 8 * S;
+        float tw = Measure(time, _display, 14.5f * S);
+        float total = ringR * 2 + 9 * S + tw;
+        float x = r.MidX - total / 2f;
+        MiniRing(x + ringR, r.MidY, ringR, TimerProgress(), tc);
+        Text(time, x + ringR * 2 + 9 * S, Base(r.MidY, 14.5f), _display, 14.5f * S, Fg);
+    }
+
+    private void CompactEvent(SKRect r, CalendarEvent ev)
+    {
+        var now = DateTime.Now;
+        float left = r.Left + 16 * S;
+        Icon("\uE787", left + 7 * S, r.MidY, 13 * S, Accent);
+        left += 22 * S;
+
+        string when = ev.IsOngoing(now) ? Loc.T("agenda.now") : string.Format(Loc.T("agenda.in"), FormatSpan(ev.Start - now));
+        float ww = Measure(when, _display, 12.5f * S);
+        float right = r.Right - 16 * S;
+        Text(when, right, Base(r.MidY, 12.5f), _display, 12.5f * S, Accent, SKTextAlign.Right);
+
+        string title = Truncate(ev.Title, _textSemi, 13 * S, right - ww - 10 * S - left);
+        Text(title, left, Base(r.MidY, 13), _textSemi, 13 * S, Fg);
+    }
+
+    private void CompactIdle(SKRect r)
+    {
         string clock = DateTime.Now.ToString("HH:mm");
         var weather = _state.Weather;
-        float baseY = rect.MidY + 4.5f * scale;
-        var fg = new SKColor(245, 245, 247, a);
+        float y = Base(r.MidY, 13.5f);
 
-        if (weather.HasData)
+        if (!weather.HasData)
         {
-            string glyph = WeatherGlyph(weather.WeatherCode);
-            string temp = $"{Math.Round(weather.TempC)}\u00b0";
-            float iconSize = 14 * scale;
-            float textSize = 13 * scale;
-            float gap = 7 * scale;
-            float iconW = Measure(glyph, _icons, iconSize);
-            float tempW = Measure(temp, _textBold, textSize);
-            float clockW = Measure(clock, _textBold, textSize);
-            float total = iconW + gap + tempW + gap + clockW;
-            float x = rect.MidX - total / 2f;
-
-            Text(c, glyph, x, baseY, _icons, iconSize, Accent.WithAlpha(a));
-            x += iconW + gap;
-            Text(c, temp, x, baseY, _textBold, textSize, fg);
-            x += tempW + gap;
-            Text(c, clock, x, baseY, _textBold, textSize, fg);
-        }
-        else
-        {
-            Text(c, clock, rect.MidX, baseY, _textBold, 13 * scale, fg, SKTextAlign.Center);
-        }
-    }
-
-    /// <summary>
-    /// Maps a WMO weather interpretation code to an icon-font glyph. Uses only
-    /// glyphs that render well in both Segoe MDL2 (Win10) and Segoe Fluent
-    /// (Win11): sun (E706), cloud (E753), rain drop (EB42), lightning (E945).
-    /// There is no good snowflake in MDL2, so snow/fog fall back to the cloud.
-    /// </summary>
-    private static string WeatherGlyph(int code) => code switch
-    {
-        0 => "\uE706",                         // clear sky -> sun
-        1 or 2 or 3 => "\uE753",               // mainly clear/partly/overcast -> cloud
-        45 or 48 => "\uE753",                  // fog -> cloud
-        >= 51 and <= 67 => "\uEB42",           // drizzle/rain -> drop
-        >= 71 and <= 77 => "\uE753",           // snow -> cloud (no snowflake glyph)
-        >= 80 and <= 82 => "\uEB42",           // rain showers -> drop
-        85 or 86 => "\uE753",                  // snow showers -> cloud
-        >= 95 => "\uE945",                     // thunderstorm -> lightning
-        _ => "\uE753",                         // default -> cloud
-    };
-
-    /// <summary>
-    /// Live-computed song position from the last GSMTC sample. Interpolated while
-    /// playing and clamped to the track duration.
-    /// </summary>
-    private static double ComputeElapsed(MediaSnapshot media)
-    {
-        double elapsed = media.PositionSec;
-        if (media.IsPlaying && media.PosTicks > 0)
-            elapsed += (DateTime.UtcNow.Ticks - media.PosTicks) / 1e7;
-        if (media.DurationSec > 0) elapsed = Math.Min(elapsed, media.DurationSec);
-        return elapsed < 0 ? 0 : elapsed;
-    }
-
-    // ---- Alert ----
-    private void DrawAlert(SKCanvas c, SKRect rect, float alpha, AlertInfo alert, float scale)
-    {
-        byte a = (byte)(alpha * 255);
-        float pad = 14 * scale;
-        float iconBox = 34 * scale;
-        float left = rect.Left + pad;
-        float iconY = rect.MidY - iconBox / 2;
-
-        using (var bg = new SKPaint { IsAntialias = true, Color = alert.Accent.WithAlpha((byte)(a * 0.25f)) })
-        {
-            var ir = new SKRect(left, iconY, left + iconBox, iconY + iconBox);
-            c.DrawRoundRect(ir, 10 * scale, 10 * scale, bg);
-        }
-        if (alert.Image != null)
-        {
-            var ir = new SKRect(left, iconY, left + iconBox, iconY + iconBox);
-            DrawRoundImage(c, alert.Image, ir, 10 * scale, a);
-        }
-        else
-        {
-            Text(c, alert.Icon, left + iconBox / 2, rect.MidY + 6 * scale, _icons, 16 * scale,
-                alert.Accent.WithAlpha(a), SKTextAlign.Center);
-        }
-
-        float tx = left + iconBox + 11 * scale;
-        bool hasProgress = alert.Progress.HasValue;
-        bool hasSub = !string.IsNullOrEmpty(alert.Subtitle);
-
-        if (hasProgress)
-        {
-            // HUD style (volume / brightness): title on top, a progress bar below.
-            Text(c, alert.Title, tx, rect.MidY - 3 * scale, _textBold, 13 * scale,
-                new SKColor(245, 245, 247, a));
-
-            float barLeft = tx;
-            float barRight = rect.Right - pad;
-            float barY = rect.MidY + 11 * scale;
-            float bh = 5 * scale;
-            var track = new SKRect(barLeft, barY - bh / 2, barRight, barY + bh / 2);
-            using (var tp = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.18f)) })
-                c.DrawRoundRect(track, bh / 2, bh / 2, tp);
-            float prog = Clamp01(alert.Progress!.Value);
-            if (prog > 0)
-            {
-                var fill = new SKRect(barLeft, barY - bh / 2, barLeft + (barRight - barLeft) * prog, barY + bh / 2);
-                using var fp = new SKPaint { IsAntialias = true, Color = alert.Accent.WithAlpha(a) };
-                c.DrawRoundRect(fill, bh / 2, bh / 2, fp);
-            }
+            Text(clock, r.MidX, y, _display, 13.5f * S, Fg, SKTextAlign.Center);
             return;
         }
 
-        float titleY = hasSub ? rect.MidY - 1 * scale : rect.MidY + 5 * scale;
-        string title = Truncate(alert.Title, _textBold, 13 * scale, 230 * scale);
-        Text(c, title, tx, titleY, _textBold, 13 * scale, new SKColor(245, 245, 247, a));
+        string glyph = WeatherGlyph(weather.WeatherCode);
+        string temp = $"{Math.Round(weather.TempC)}\u00b0";
+        float iconSize = 14 * S, size = 13.5f * S, gap = 7 * S, dot = 3 * S;
+        float iconW = Measure(glyph, _icons, iconSize);
+        float tempW = Measure(temp, _display, size);
+        float clockW = Measure(clock, _display, size);
+        float total = iconW + gap + tempW + gap * 1.6f + dot + gap * 1.6f + clockW;
+        float x = r.MidX - total / 2f;
+
+        Text(glyph, x, Base(r.MidY, 14, icon: true), _icons, iconSize, Accent);
+        x += iconW + gap;
+        Text(temp, x, y, _display, size, Fg);
+        x += tempW + gap * 1.6f;
+        Circle(x + dot / 2, r.MidY, dot / 2, Fg3);
+        x += dot + gap * 1.6f;
+        Text(clock, x, y, _display, size, Fg);
+    }
+
+    // =====================================================================
+    // Alerts (compact)
+    // =====================================================================
+
+    private void DrawAlert(SKRect r, AlertInfo alert)
+    {
+        float box = 38 * S;
+        float left = r.Left + 12 * S;
+        var ir = new SKRect(left, r.MidY - box / 2, left + box, r.MidY + box / 2);
+
+        if (alert.Image != null) DrawRoundImage(alert.Image, ir, 11 * S);
+        else
+        {
+            RoundRect(ir, 11 * S, alert.Accent.WithAlpha(46));
+            Icon(alert.Icon, ir.MidX, ir.MidY, 16 * S, alert.Accent);
+        }
+
+        float tx = ir.Right + 12 * S;
+        float right = r.Right - 18 * S;
+
+        if (alert.Progress is { } progress)
+        {
+            float p = Clamp01(progress);
+            string pct = $"{Math.Round(p * 100)}%";
+            Text(alert.Title, tx, r.MidY - 3 * S, _textSemi, 13 * S, Fg);
+            Text(pct, right, r.MidY - 3 * S, _display, 12 * S, Fg2, SKTextAlign.Right);
+            float by = r.MidY + 10 * S, bh = 5 * S;
+            RoundRect(new SKRect(tx, by - bh / 2, right, by + bh / 2), bh / 2, White(0.14f));
+            float shown = Anim("alert.progress", p, 20);
+            if (shown > 0)
+                RoundRect(new SKRect(tx, by - bh / 2, tx + (right - tx) * shown, by + bh / 2), bh / 2, alert.Accent);
+            return;
+        }
+
+        bool hasSub = !string.IsNullOrEmpty(alert.Subtitle);
+        float max = right - tx;
         if (hasSub)
         {
-            string sub = Truncate(alert.Subtitle!, _text, 11.5f * scale, 230 * scale);
-            Text(c, sub, tx, rect.MidY + 14 * scale, _text, 11.5f * scale,
-                new SKColor(255, 255, 255, (byte)(a * 0.65f)));
+            Text(Truncate(alert.Title, _textSemi, 13 * S, max), tx, r.MidY - 2 * S, _textSemi, 13 * S, Fg);
+            Text(Truncate(alert.Subtitle!, _text, 11.5f * S, max), tx, r.MidY + 14 * S, _text, 11.5f * S, Fg2);
         }
-    }
-
-    // ---- Expanded ----
-    private void DrawExpanded(SKCanvas c, SKRect rect, float alpha, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
-    {
-        byte a = (byte)(alpha * 255);
-        float padX = 16 * scale;
-        float navH = 34 * scale;
-        var bodyRect = new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom - navH);
-
-        switch (_state.View)
+        else
         {
-            case ViewKind.Music: DrawMusic(c, bodyRect, a, scale, regions, winX, winY, interactive); break;
-            case ViewKind.Timer: DrawTimer(c, bodyRect, a, scale, regions, winX, winY, interactive); break;
-            case ViewKind.Camera: DrawCamera(c, bodyRect, a, scale); break;
-            case ViewKind.Tasks: DrawTasks(c, bodyRect, a, scale, regions, winX, winY, interactive); break;
-            case ViewKind.Settings: DrawSettings(c, bodyRect, a, scale, regions, winX, winY, interactive); break;
+            Text(Truncate(alert.Title, _textSemi, 13 * S, max), tx, Base(r.MidY, 13), _textSemi, 13 * S, Fg);
         }
-
-        DrawNav(c, rect, navH, a, scale, regions, winX, winY, interactive);
-
-        if (_state.View == ViewKind.Music) DrawMusicControls(c, bodyRect, a, scale, regions, winX, winY, interactive);
-
-        DrawPinToast(c, rect, scale);
     }
 
-    /// <summary>
-    /// Floating "pinned mode" toast shown briefly at the top-center of the
-    /// expanded panel after toggling the pin via double-click. Fades in, holds,
-    /// then fades out on its own; purely informative (no hit region).
-    /// </summary>
-    private void DrawPinToast(SKCanvas c, SKRect rect, float scale)
+    // =====================================================================
+    // Tab bar
+    // =====================================================================
+
+    private static string TabIcon(ViewKind v) => v switch
     {
-        if (_state.PinToastExpiryTicks == 0) return;
-        long remaining = _state.PinToastExpiryTicks - DateTime.UtcNow.Ticks;
-        if (remaining <= 0) return;
+        ViewKind.Music => "\uE8D6",
+        ViewKind.Timer => "\uE916",
+        ViewKind.Camera => "\uE722",
+        ViewKind.Tasks => "\uE8FD",
+        ViewKind.Agenda => "\uE787",
+        ViewKind.Monitor => "\uE7F4",
+        ViewKind.Clipboard => "\uE77F",
+        ViewKind.Settings => "\uE713",
+        _ => "\uE700",
+    };
 
-        // Envelope: fade-in over the first 160ms, fade-out over the last 280ms.
-        const float totalMs = 1400f, fadeInMs = 160f, fadeOutMs = 280f;
-        float elapsedMs = totalMs - (float)(remaining / TimeSpan.TicksPerMillisecond);
-        float fade = 1f;
-        if (elapsedMs < fadeInMs) fade = elapsedMs / fadeInMs;
-        else if (remaining < fadeOutMs * TimeSpan.TicksPerMillisecond)
-            fade = (float)(remaining / TimeSpan.TicksPerMillisecond) / fadeOutMs;
-        fade = Clamp01(fade);
-        if (fade <= 0.01f) return;
-        byte a = (byte)(fade * 255);
+    private static string TabLabel(ViewKind v) => Loc.T("tab." + v.ToString().ToLowerInvariant());
 
-        string label = Loc.T(_state.PinToastPinned ? "pin.toast.on" : "pin.toast.off");
-        const string icon = "\uE718"; // Pin glyph
-        float fontSize = 12 * scale;
-        float iconSize = 11 * scale;
-        float gap = 6 * scale;
-        float iconW = Measure(icon, _icons, iconSize);
-        float textW = Measure(label, _textBold, fontSize);
-        float padX = 12 * scale, h = 26 * scale;
-        float contentW = iconW + gap + textW;
-        float chipW = contentW + padX * 2;
-        float cx = rect.MidX;
-        float top = rect.Top + 8 * scale;
-        var chip = new SKRect(cx - chipW / 2, top, cx + chipW / 2, top + h);
-
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(20, 20, 22, (byte)(a * 0.92f)) })
-            c.DrawRoundRect(chip, h / 2, h / 2, bg);
-
-        float midY = chip.MidY;
-        float left = chip.Left + padX;
-        Text(c, icon, left, midY + 4 * scale, _icons, iconSize, Accent.WithAlpha(a));
-        Text(c, label, left + iconW + gap, midY + 4 * scale, _textBold, fontSize,
-            new SKColor(245, 245, 247, a));
+    private List<ViewKind> VisibleTabs()
+    {
+        var list = new List<ViewKind>();
+        foreach (var v in AppSettings.ToggleableTabs)
+            if (_state.Settings.EnabledTabs.Contains(v)) list.Add(v);
+        list.Add(ViewKind.Settings); // always reachable
+        return list;
     }
 
-    private void DrawMusic(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
+    private void DrawNav(SKRect nav)
+    {
+        var tabs = VisibleTabs();
+        var bar = new SKRect(nav.Left + 10 * S, nav.Top + 4 * S, nav.Right - 10 * S, nav.Bottom - 10 * S);
+        RoundRect(bar, bar.Height / 2, White(0.055f));
+
+        float tabW = bar.Width / tabs.Count;
+        int activeIdx = Math.Max(0, tabs.IndexOf(_state.View));
+        float pos = Anim("nav.pos", activeIdx, 16);
+        var ind = new SKRect(bar.Left + pos * tabW + 3 * S, bar.Top + 3 * S,
+            bar.Left + (pos + 1) * tabW - 3 * S, bar.Bottom - 3 * S);
+        RoundRect(ind, ind.Height / 2, White(0.13f));
+
+        for (int i = 0; i < tabs.Count; i++)
+        {
+            var v = tabs[i];
+            var tr = new SKRect(bar.Left + i * tabW, bar.Top, bar.Left + (i + 1) * tabW, bar.Bottom);
+            float on = Anim("nav.on." + v, v == _state.View ? 1 : 0, 14);
+            var col = Lerp(Fg2, v == ViewKind.Music && _glow > 0.01f ? _theme : Accent, on);
+            Icon(TabIcon(v), tr.MidX, tr.MidY, (15 + on) * S, col);
+            AddRegion(SKRect.Inflate(tr, -3 * S, -3 * S), () => _act.SelectView(v), hover: v != _state.View);
+        }
+    }
+
+    // =====================================================================
+    // Music
+    // =====================================================================
+
+    private void DrawMusic(SKRect b)
     {
         var media = _state.Media;
-        float padX = 18 * scale;
-        if (!media.HasSession || string.IsNullOrEmpty(media.Title))
+        float padX = 20 * S;
+        bool has = media.HasSession && !string.IsNullOrEmpty(media.Title);
+
+        if (!has)
         {
-            Text(c, Loc.T("music.nothing"), rect.MidX, rect.Top + 34 * scale, _text, 13 * scale,
-                new SKColor(255, 255, 255, (byte)(a * 0.6f)), SKTextAlign.Center);
+            Icon("\uE8D6", b.MidX, b.Top + 56 * S, 28 * S, Fg3);
+            Text(Loc.T("music.nothing"), b.MidX, b.Top + 98 * S, _textSemi, 13 * S, Fg2, SKTextAlign.Center);
+            DrawVolumeRow(b, b.Bottom - 30 * S);
             return;
         }
 
-        float artSize = 52 * scale;
-        float artX = rect.Left + padX;
-        float artY = rect.Top + 16 * scale;
-        var ar = new SKRect(artX, artY, artX + artSize, artY + artSize);
-        if (media.Art != null) DrawRoundImage(c, media.Art, ar, 13 * scale, a);
+        // ---- header: artwork + titles ----
+        float artSize = 64 * S;
+        var ar = new SKRect(b.Left + padX, b.Top + 20 * S, b.Left + padX + artSize, b.Top + 20 * S + artSize);
+        if (_glow > 0.01f)
+        {
+            using var sh = new SKPaint
+            {
+                IsAntialias = true,
+                Color = _theme.WithAlpha((byte)(110 * _glow)),
+                MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 10 * S),
+            };
+            _c.DrawRoundRect(new SKRect(ar.Left + 4 * S, ar.Top + 8 * S, ar.Right - 4 * S, ar.Bottom + 6 * S), 14 * S, 14 * S, sh);
+        }
+        if (media.Art != null) DrawRoundImage(media.Art, ar, 14 * S);
         else
         {
-            using var ph = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.08f)) };
-            c.DrawRoundRect(ar, 13 * scale, 13 * scale, ph);
-            Text(c, "\uE8D6", ar.MidX, ar.MidY + 8 * scale, _icons, 22 * scale,
-                new SKColor(255, 255, 255, a), SKTextAlign.Center);
+            RoundRect(ar, 14 * S, White(0.08f));
+            Icon("\uE8D6", ar.MidX, ar.MidY, 24 * S, Fg2);
         }
 
-        float tx = artX + artSize + 14 * scale;
-        string title = Truncate(media.Title, _textBold, 15 * scale, rect.Width - (tx - rect.Left) - padX);
-        Text(c, title, tx, artY + 22 * scale, _textBold, 15 * scale, new SKColor(245, 245, 247, a));
-        string artist = Truncate(string.IsNullOrEmpty(media.Artist) ? "—" : media.Artist,
-            _text, 12 * scale, rect.Width - (tx - rect.Left) - padX);
-        Text(c, artist, tx, artY + 41 * scale, _text, 12 * scale, new SKColor(255, 255, 255, (byte)(a * 0.65f)));
+        float tx = ar.Right + 14 * S;
+        float tmax = b.Right - padX - tx - 26 * S;
+        Text(Truncate(media.Title, _display, 16 * S, tmax), tx, ar.Top + 27 * S, _display, 16 * S, Fg);
+        string artist = string.IsNullOrEmpty(media.Artist) ? "—" : media.Artist;
+        Text(Truncate(artist, _text, 12.5f * S, tmax), tx, ar.Top + 47 * S, _text, 12.5f * S, Fg2);
+        DrawBars(b.Right - padX, ar.Top + 22 * S, media.IsPlaying);
 
-        // Progress bar with elapsed / duration, flanking the track.
+        // ---- progress ----
         double dur = media.DurationSec;
         double elapsed = ComputeElapsed(media);
-
-        // While the user is dragging/clicking the bar (or just after committing),
-        // the bar follows the cursor instead of the reported playback position.
         bool seeking = _state.MediaSeeking || DateTime.UtcNow.Ticks < _state.MediaSeekStickyTicks;
         float prog = dur > 0 ? Clamp01((float)(elapsed / dur)) : 0f;
         if (seeking)
@@ -515,602 +628,885 @@ public sealed class Renderer
             if (dur > 0) elapsed = prog * dur;
         }
 
-        float rowY = artY + artSize + 18 * scale;
-        float tsize = 10.5f * scale;
-        var subColor = new SKColor(255, 255, 255, (byte)(a * 0.6f));
-        string elStr = PomodoroTimer.Format((int)elapsed);
-        string durStr = dur > 0 ? PomodoroTimer.Format((int)dur) : "--:--";
-        float durW = Measure(durStr, _text, tsize);
-        float elW = Measure(elStr, _text, tsize);
-        Text(c, elStr, rect.Left + padX, rowY + 3.5f * scale, _text, tsize, subColor);
-        Text(c, durStr, rect.Right - padX, rowY + 3.5f * scale, _text, tsize, subColor, SKTextAlign.Right);
+        float barY = ar.Bottom + 22 * S;
+        float bl = b.Left + padX, br = b.Right - padX;
+        var hit = new SKRect(bl - 6 * S, barY - 11 * S, br + 6 * S, barY + 11 * S);
+        bool hot = dur > 0 && (Hot(hit) || _state.MediaSeeking);
+        float grow = Anim("seek.hot", hot ? 1 : 0, 18);
+        float bh = (4 + 2 * grow) * S;
+        RoundRect(new SKRect(bl, barY - bh / 2, br, barY + bh / 2), bh / 2, White(0.13f));
+        if (prog > 0)
+            RoundRect(new SKRect(bl, barY - bh / 2, bl + (br - bl) * prog, barY + bh / 2), bh / 2, _theme);
+        if (grow > 0.01f)
+            Circle(bl + (br - bl) * prog, barY, 6.5f * S * grow, Fg);
+        if (_interactive && dur > 0)
+            AddDragRegion(hit,
+                f => _act.MediaSeekPreview(BarFraction(hit, bl, br, f)),
+                f => _act.MediaSeek(BarFraction(hit, bl, br, f)));
 
-        float barLeft = rect.Left + padX + elW + 9 * scale;
-        float barRight = rect.Right - padX - durW - 9 * scale;
-        if (barRight > barLeft)
+        string el = PomodoroTimer.Format((int)elapsed);
+        string rem = dur > 0 ? "-" + PomodoroTimer.Format((int)Math.Max(0, dur - elapsed)) : "--:--";
+        Text(el, bl, barY + 18 * S, _text, 10.5f * S, Fg3);
+        Text(rem, br, barY + 18 * S, _text, 10.5f * S, Fg3, SKTextAlign.Right);
+
+        // ---- transport ----
+        float cy = barY + 44 * S;
+        float gap = 58 * S;
+        IconButton("\uE892", b.MidX - gap, cy, 19 * S, 20 * S, () => _act.MediaControl("previous"));
+        IconButton("\uE893", b.MidX + gap, cy, 19 * S, 20 * S, () => _act.MediaControl("next"));
+
+        float pr = 22 * S;
+        var playRect = new SKRect(b.MidX - pr, cy - pr, b.MidX + pr, cy + pr);
+        Circle(b.MidX, cy, pr, Fg);
+        // Nudge the play glyph right a hair so it looks optically centered.
+        Icon(media.IsPlaying ? "\uE769" : "\uE768", b.MidX + (media.IsPlaying ? 0 : 1.5f * S), cy, 17 * S, new SKColor(8, 8, 10));
+        AddRegion(playRect, () => _act.MediaControl("toggle"), radius: pr, dark: true);
+
+        DrawVolumeRow(b, cy + 42 * S);
+    }
+
+    private void DrawVolumeRow(SKRect b, float cy)
+    {
+        if (_state.Volume < 0) return; // no audio endpoint
+        float padX = 20 * S;
+        float level = _state.VolumeDragging ? _state.VolumeDragValue : (_state.Muted ? 0f : _state.Volume);
+        string glyph = level <= 0.001f ? "\uE74F" : level < 0.33f ? "\uE993" : level < 0.66f ? "\uE994" : "\uE995";
+
+        float ix = b.Left + padX + 8 * S;
+        IconButton(glyph, ix, cy, 14 * S, 15 * S, () => _act.ToggleMute());
+
+        float sl = ix + 22 * S, sr = b.Right - padX - 36 * S;
+        var hit = new SKRect(sl - 6 * S, cy - 11 * S, sr + 6 * S, cy + 11 * S);
+        bool hot = Hot(hit) || _state.VolumeDragging;
+        float grow = Anim("vol.hot", hot ? 1 : 0, 18);
+        float shown = _state.VolumeDragging ? level : Anim("vol.level", level, 18);
+        float bh = (4 + 2 * grow) * S;
+        RoundRect(new SKRect(sl, cy - bh / 2, sr, cy + bh / 2), bh / 2, White(0.13f));
+        if (shown > 0)
+            RoundRect(new SKRect(sl, cy - bh / 2, sl + (sr - sl) * shown, cy + bh / 2), bh / 2, White(0.85f));
+        if (grow > 0.01f) Circle(sl + (sr - sl) * shown, cy, 6.5f * S * grow, Fg);
+        Text($"{Math.Round(level * 100)}", b.Right - padX, Base(cy, 11.5f), _display, 11.5f * S, Fg2, SKTextAlign.Right);
+
+        if (_interactive)
+            AddDragRegion(hit,
+                f => _act.VolumePreview(BarFraction(hit, sl, sr, f)),
+                f => _act.VolumeCommit(BarFraction(hit, sl, sr, f)));
+    }
+
+    // =====================================================================
+    // Timer
+    // =====================================================================
+
+    private float TimerProgress() =>
+        _state.TimerTotal > 0 ? Clamp01((float)_state.TimerRemaining / _state.TimerTotal) : 0f;
+
+    private void DrawTimer(SKRect b)
+    {
+        var tc = (SKColor)(uint)_state.TimerAccentArgb;
+        float ringR = 54 * S, stroke = 7 * S;
+        float cx = b.Left + 22 * S + ringR, cy = b.MidY + 2 * S;
+        var oval = new SKRect(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+
+        using (var track = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = tc.WithAlpha(40) })
+            _c.DrawOval(oval, track);
+        float p = Anim("timer.arc", TimerProgress(), 10);
+        if (p > 0.001f)
         {
-            float bh = 3.5f * scale;
-            var track = new SKRect(barLeft, rowY - bh / 2, barRight, rowY + bh / 2);
-            using (var tp = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.15f)) })
-                c.DrawRoundRect(track, bh / 2, bh / 2, tp);
-            if (prog > 0)
+            using var arc = new SKPaint
             {
-                var fill = new SKRect(barLeft, rowY - bh / 2, barLeft + (barRight - barLeft) * prog, rowY + bh / 2);
-                using var fp = new SKPaint { IsAntialias = true, Color = Accent.WithAlpha(a) };
-                c.DrawRoundRect(fill, bh / 2, bh / 2, fp);
-            }
-
-            // Draggable seek handle + hit region. Only when the bar is interactive
-            // and the source reports a duration (otherwise seeking is impossible).
-            if (interactive && dur > 0)
-            {
-                float knobX = barLeft + (barRight - barLeft) * prog;
-                float knobR = (seeking ? 6.5f : 5f) * scale;
-                using (var kp = new SKPaint { IsAntialias = true, Color = new SKColor(245, 245, 247, a) })
-                    c.DrawCircle(knobX, rowY, knobR, kp);
-
-                // Generous hit area covering the full bar row so the thin bar is
-                // easy to grab and click.
-                float hitH = 11 * scale;
-                var hit = new SKRect(barLeft - knobR, rowY - hitH, barRight + knobR, rowY + hitH);
-                float bl = barLeft, br = barRight;
-                regions.Add(new HitRegion
-                {
-                    Rect = hit,
-                    OnDrag = f => _actions.MediaSeekPreview(BarFraction(hit, bl, br, f)),
-                    OnDragCommit = f => _actions.MediaSeek(BarFraction(hit, bl, br, f)),
-                });
-            }
+                IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = tc, StrokeCap = SKStrokeCap.Round,
+            };
+            _c.DrawArc(oval, -90, 360 * p, false, arc);
         }
-    }
 
-    /// <summary>
-    /// Converts a 0..1 fraction measured across the (padded) hit region into a
-    /// 0..1 fraction across the actual track segment.
-    /// </summary>
-    private static float BarFraction(SKRect hit, float barLeft, float barRight, float hitFraction)
-    {
-        float x = hit.Left + hit.Width * hitFraction;
-        float span = barRight - barLeft;
-        if (span <= 0) return 0;
-        return Clamp01((x - barLeft) / span);
-    }
-
-    private void DrawMusicControls(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
-    {
-        var media = _state.Media;
-        if (!media.HasSession || string.IsNullOrEmpty(media.Title)) return;
-
-        float y = rect.Bottom - 16 * scale;
-        float cx = rect.MidX;
-        float gap = 30 * scale;
-        var color = new SKColor(245, 245, 247, a);
-
-        IconButton(c, "\uE892", cx - gap, y, 18 * scale, color, scale, regions, winX, winY,
-            interactive, () => _actions.MediaControl("previous"));
-        IconButton(c, media.IsPlaying ? "\uE769" : "\uE768", cx, y, 22 * scale, color, scale, regions, winX, winY,
-            interactive, () => _actions.MediaControl("toggle"));
-        IconButton(c, "\uE893", cx + gap, y, 18 * scale, color, scale, regions, winX, winY,
-            interactive, () => _actions.MediaControl("next"));
-    }
-
-    private void DrawTimer(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
-    {
-        var accent = ((SKColor)(uint)_state.TimerAccentArgb).WithAlpha(a);
         string time = PomodoroTimer.Format(_state.TimerRemaining);
-        Text(c, time, rect.MidX, rect.Top + 46 * scale, _textBold, 40 * scale, accent, SKTextAlign.Center);
+        Text(time, cx, cy + 6 * S, _displayBold, 25 * S, Fg, SKTextAlign.Center);
+        Text(Loc.T("preset." + _state.TimerLabel), cx, cy + 24 * S, _textSemi, 11 * S, tc, SKTextAlign.Center);
 
-        // Presets
-        float py = rect.Top + 70 * scale;
-        float chipH = 24 * scale;
+        // ---- right column: presets + actions ----
+        float x0 = oval.Right + 26 * S, x1 = b.Right - 22 * S;
         var presets = PomodoroTimer.Presets;
-        float[] widths = new float[presets.Length];
-        float totalW = 0;
-        for (int i = 0; i < presets.Length; i++)
-        {
-            widths[i] = Measure(Loc.T("preset." + presets[i].Label), _text, 12 * scale) + 22 * scale;
-            totalW += widths[i];
-        }
-        totalW += 7 * scale * (presets.Length - 1);
-        float px = rect.MidX - totalW / 2f;
-        for (int i = 0; i < presets.Length; i++)
-        {
-            bool active = presets[i].Label == _state.TimerLabel;
-            var chip = new SKRect(px, py, px + widths[i], py + chipH);
-            using (var bg = new SKPaint
-            {
-                IsAntialias = true,
-                Color = active ? presets[i].Accent.WithAlpha(a) : new SKColor(255, 255, 255, (byte)(a * 0.08f)),
-            })
-                c.DrawRoundRect(chip, chipH / 2, chipH / 2, bg);
-            Text(c, Loc.T("preset." + presets[i].Label), chip.MidX, chip.MidY + 4.5f * scale, _text, 12 * scale,
-                active ? new SKColor(11, 11, 13, a) : new SKColor(255, 255, 255, (byte)(a * 0.85f)),
-                SKTextAlign.Center);
-            int idx = i;
-            AddRegion(regions, chip, winX, winY, interactive, () => _actions.TimerSelectPreset(idx));
-            px += widths[i] + 7 * scale;
-        }
+        float segH = 30 * S;
+        var seg = new SKRect(x0, cy - 46 * S, x1, cy - 46 * S + segH);
+        int sel = Array.FindIndex(presets, pr => pr.Label == _state.TimerLabel);
+        Segmented(seg, presets.Select(pr => Loc.T("preset." + pr.Label)).ToArray(), Math.Max(0, sel),
+            i => _act.TimerSelectPreset(i), "timer.seg", presets[Math.Max(0, sel)].Accent);
 
-        // Actions: Start/Pause + Reset
-        float ay = py + chipH + 12 * scale;
-        float btnH = 30 * scale;
-        string startLabel = _state.TimerRunning ? Loc.T("timer.pause") : Loc.T("timer.start");
-        float w1 = Measure(startLabel, _textBold, 13 * scale) + 36 * scale;
-        float w2 = Measure(Loc.T("timer.reset"), _text, 13 * scale) + 30 * scale;
-        float gap = 10 * scale;
-        float total = w1 + gap + w2;
-        float bx = rect.MidX - total / 2f;
+        float btnH = 40 * S;
+        float by = cy + 4 * S;
+        var reset = new SKRect(x1 - btnH, by, x1, by + btnH);
+        var start = new SKRect(x0, by, reset.Left - 10 * S, by + btnH);
+        RoundRect(start, btnH / 2, tc);
+        string label = _state.TimerRunning ? Loc.T("timer.pause") : Loc.T("timer.start");
+        string glyph = _state.TimerRunning ? "\uE769" : "\uE768";
+        float lw = Measure(label, _textSemi, 13.5f * S) + 20 * S;
+        float lx = start.MidX - lw / 2;
+        var on = OnColor(tc);
+        Icon(glyph, lx + 6 * S, start.MidY, 12 * S, on);
+        Text(label, lx + 20 * S, Base(start.MidY, 13.5f), _textSemi, 13.5f * S, on);
+        AddRegion(start, () => _act.TimerToggle(), dark: true);
 
-        var startBtn = new SKRect(bx, ay, bx + w1, ay + btnH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = ((SKColor)(uint)_state.TimerAccentArgb).WithAlpha(a) })
-            c.DrawRoundRect(startBtn, btnH / 2, btnH / 2, bg);
-        Text(c, startLabel, startBtn.MidX, startBtn.MidY + 4.5f * scale, _textBold, 13 * scale,
-            new SKColor(11, 11, 13, a), SKTextAlign.Center);
-        AddRegion(regions, startBtn, winX, winY, interactive, () => _actions.TimerToggle());
-
-        var resetBtn = new SKRect(bx + w1 + gap, ay, bx + w1 + gap + w2, ay + btnH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.1f)) })
-            c.DrawRoundRect(resetBtn, btnH / 2, btnH / 2, bg);
-        Text(c, Loc.T("timer.reset"), resetBtn.MidX, resetBtn.MidY + 4.5f * scale, _text, 13 * scale,
-            new SKColor(245, 245, 247, a), SKTextAlign.Center);
-        AddRegion(regions, resetBtn, winX, winY, interactive, () => _actions.TimerReset());
+        RoundRect(reset, btnH / 2, White(0.1f));
+        Icon("\uE72C", reset.MidX, reset.MidY, 14 * S, Fg);
+        AddRegion(reset, () => _act.TimerReset());
     }
 
-    private void DrawCamera(SKCanvas c, SKRect rect, byte a, float scale)
+    // =====================================================================
+    // Camera
+    // =====================================================================
+
+    private void DrawCamera(SKRect b)
     {
-        float padX = 16 * scale;
-        var view = new SKRect(rect.Left + padX, rect.Top + 14 * scale, rect.Right - padX, rect.Bottom - 6 * scale);
-        float r = 14 * scale;
+        var view = new SKRect(b.Left + 14 * S, b.Top + 14 * S, b.Right - 14 * S, b.Bottom - 4 * S);
+        float r = 20 * S;
 
         lock (_state.CameraLock)
         {
             if (_state.HasCameraFrame && _state.CameraBitmap != null)
             {
-                c.Save();
-                using (var clip = new SKPath())
-                {
-                    clip.AddRoundRect(view, r, r);
-                    c.ClipPath(clip, antialias: true);
-                }
-                c.Translate(view.MidX, 0);
-                c.Scale(-1, 1);
-                c.Translate(-view.MidX, 0);
+                _c.Save();
+                _c.ClipRoundRect(new SKRoundRect(view, r, r), SKClipOperation.Intersect, true);
+                _c.Translate(view.MidX, 0);
+                _c.Scale(-1, 1);
+                _c.Translate(-view.MidX, 0);
                 var dst = FitCover(_state.CameraBitmap.Width, _state.CameraBitmap.Height, view);
                 using var paint = new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.Medium };
-                c.DrawBitmap(_state.CameraBitmap, dst, paint);
-                c.Restore();
+                _c.DrawBitmap(_state.CameraBitmap, dst, paint);
+                _c.Restore();
+
+                // Recording-style live dot.
+                Circle(view.Left + 16 * S, view.Top + 16 * S, 4 * S, new SKColor(48, 209, 88));
                 return;
             }
         }
 
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.06f)) })
-            c.DrawRoundRect(view, r, r, bg);
+        RoundRect(view, r, White(0.05f));
+        Icon("\uE722", view.MidX, view.MidY - 12 * S, 24 * S, Fg3);
         string msg = _state.CameraError ?? Loc.T("camera.starting");
-        Text(c, msg, view.MidX, view.MidY + 5 * scale, _text, 13 * scale,
-            new SKColor(255, 255, 255, (byte)(a * 0.7f)), SKTextAlign.Center);
+        Text(Truncate(msg, _text, 12.5f * S, view.Width - 30 * S), view.MidX, view.MidY + 22 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
     }
 
-    private void DrawTasks(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
+    // =====================================================================
+    // Tasks
+    // =====================================================================
+
+    private void DrawTasks(SKRect b)
     {
-        // While composing, the whole body becomes the inline editor.
-        if (_state.Composer.Active)
-        {
-            DrawComposer(c, rect, a, scale, regions, winX, winY, interactive);
-            return;
-        }
+        if (_state.Composer.Active) { DrawComposer(b); return; }
 
-        float padX = 16 * scale;
+        float padX = 20 * S;
         var tasks = _state.Settings.Tasks;
+        int pending = tasks.Count(t => !t.Done);
 
-        // Header: title + add button (opens the inline composer).
-        float headY = rect.Top + 22 * scale;
-        Text(c, Loc.T("tab.tasks"), rect.Left + padX, headY, _textBold, 14 * scale,
-            new SKColor(245, 245, 247, a));
+        // Header
+        float headY = b.Top + 30 * S;
+        Text(Loc.T("tab.tasks"), b.Left + padX, headY, _display, 17 * S, Fg);
+        if (tasks.Count > 0)
+        {
+            float tw = Measure(Loc.T("tab.tasks"), _display, 17 * S);
+            Badge($"{pending}", b.Left + padX + tw + 8 * S, headY - 6 * S, Accent);
+        }
+        float addR = 14 * S;
+        float addX = b.Right - padX - addR, addCy = headY - 6 * S;
+        Circle(addX, addCy, addR, Accent);
+        Icon("\uE710", addX, addCy, 12 * S, OnColor(Accent));
+        AddRegion(new SKRect(addX - addR, addCy - addR, addX + addR, addCy + addR), () => _act.AddTask(), radius: addR, dark: true);
 
-        float addR = 11 * scale;
-        float addX = rect.Right - padX - addR;
-        float addCy = headY - 4 * scale;
-        using (var bg = new SKPaint { IsAntialias = true, Color = Accent.WithAlpha(a) })
-            c.DrawCircle(addX, addCy, addR, bg);
-        Text(c, "\uE710", addX, addCy + 4 * scale, _icons, 11 * scale,
-            new SKColor(11, 11, 13, a), SKTextAlign.Center);
-        var addHit = new SKRect(addX - addR - 3 * scale, addCy - addR - 3 * scale,
-            addX + addR + 3 * scale, addCy + addR + 3 * scale);
-        AddRegion(regions, addHit, winX, winY, interactive, () => _actions.AddTask());
-
-        float listTop = headY + 12 * scale;
-
+        var list = new SKRect(b.Left, headY + 14 * S, b.Right, b.Bottom);
         if (tasks.Count == 0)
         {
-            Text(c, Loc.T("tasks.empty"), rect.MidX, listTop + 28 * scale, _text, 12 * scale,
-                new SKColor(255, 255, 255, (byte)(a * 0.5f)), SKTextAlign.Center);
+            Icon("\uE73E", b.MidX, list.Top + 44 * S, 24 * S, Fg3);
+            Text(Loc.T("tasks.empty"), b.MidX, list.Top + 80 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
             return;
         }
 
-        float rowH = 30 * scale;
-        int maxRows = Math.Max(0, (int)((rect.Bottom - listTop - 4 * scale) / rowH));
-        int count = Math.Min(tasks.Count, maxRows);
-        float removeX = rect.Right - padX - 9 * scale;
+        float rowH = 42 * S;
+        float scroll = BeginScroll(ViewKind.Tasks, list, tasks.Count * rowH + 8 * S);
+        float y = list.Top - scroll;
 
-        for (int i = 0; i < count; i++)
+        for (int i = 0; i < tasks.Count; i++, y += rowH)
         {
+            if (y + rowH < list.Top || y > list.Bottom) continue;
             var item = tasks[i];
-            float ry = listTop + i * rowH;
-            float midY = ry + rowH / 2f;
+            var row = new SKRect(b.Left + 10 * S, y, b.Right - 10 * S, y + rowH);
+            float midY = row.MidY;
+            int idx = i;
 
-            // Checkbox glyph (filled when done) — toggles the done state.
-            float cbX = rect.Left + padX + 9 * scale;
-            string box = item.Done ? "\uE73E" : "\uE739";
-            var boxColor = item.Done ? Accent.WithAlpha(a) : new SKColor(255, 255, 255, (byte)(a * 0.7f));
-            Text(c, box, cbX, midY + 5.5f * scale, _icons, 16 * scale, boxColor, SKTextAlign.Center);
+            // Edit area (whole row) first so the check/remove buttons sit on top of it.
+            AddRegion(new SKRect(row.Left + 40 * S, row.Top + 2 * S, row.Right - 36 * S, row.Bottom - 2 * S),
+                () => _act.BeginEditTask(idx), radius: 12 * S);
 
-            float tx = cbX + 16 * scale;
+            // Round checkbox.
+            float cbX = row.Left + 20 * S, cbR = 9.5f * S;
+            float done = Anim("task.done." + i, item.Done ? 1 : 0, 16);
+            if (done > 0.01f) Circle(cbX, midY, cbR * (0.6f + 0.4f * done), Accent.WithAlpha((byte)(255 * done)));
+            using (var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.6f * S, Color = Lerp(White(0.4f), Accent, done) })
+                _c.DrawCircle(cbX, midY, cbR, ring);
+            if (done > 0.5f) Icon("\uE73E", cbX, midY, 10 * S, OnColor(Accent));
+            AddRegion(new SKRect(cbX - 16 * S, row.Top, cbX + 16 * S, row.Bottom), () => _act.ToggleTask(idx), radius: 14 * S);
 
-            // Due-date chip on the right (before the remove button).
-            float dueRight = removeX - 16 * scale;
-            float textRight = dueRight;
-            if (item.DueAt is { } due)
+            float tx = cbX + 20 * S;
+            float removeX = row.Right - 16 * S;
+            float textRight = removeX - 18 * S;
+
+            if (item.DueAt is not null)
             {
                 string label = FormatDue(item);
-                float dsize = 10.5f * scale;
-                float dw = Measure(label, _text, dsize);
-                float glyphW = Measure("\uE787", _icons, 9.5f * scale) + 4 * scale;
                 bool overdue = item.IsOverdue;
-                var dueColor = overdue
-                    ? new SKColor(255, 90, 80, a)
-                    : (item.Done ? new SKColor(255, 255, 255, (byte)(a * 0.4f)) : Accent.WithAlpha(a));
-                float chipX = dueRight - dw;
-                Text(c, "\uE787", chipX - glyphW + 2 * scale, midY + 4 * scale, _icons, 9.5f * scale, dueColor);
-                Text(c, label, chipX, midY + 4 * scale, _text, dsize, dueColor);
-                textRight = chipX - glyphW - 6 * scale;
+                bool today = item.DueAt.Value.Date == DateTime.Today;
+                var col = overdue ? Danger : item.Done ? Fg3 : today ? Accent : Fg2;
+                float dw = Measure(label, _textSemi, 10.5f * S) + 16 * S;
+                var chip = new SKRect(textRight - dw, midY - 10 * S, textRight, midY + 10 * S);
+                RoundRect(chip, chip.Height / 2, overdue ? Danger.WithAlpha(40) : White(0.07f));
+                Text(label, chip.MidX, Base(midY, 10.5f), _textSemi, 10.5f * S, col, SKTextAlign.Center);
+                textRight = chip.Left - 8 * S;
             }
 
-            // Task text (dimmed when done) — tapping it opens the editor.
-            var txtColor = item.Done ? new SKColor(255, 255, 255, (byte)(a * 0.45f))
-                                     : new SKColor(245, 245, 247, a);
-            string txt = Truncate(item.Text, _text, 13 * scale, Math.Max(20 * scale, textRight - tx));
-            Text(c, txt, tx, midY + 4.5f * scale, _text, 13 * scale, txtColor);
+            string txt = Truncate(item.Text, _text, 13.5f * S, Math.Max(20 * S, textRight - tx));
+            Text(txt, tx, Base(midY, 13.5f), _text, 13.5f * S, item.Done ? Fg3 : Fg);
+            if (item.Done)
+            {
+                float w = Measure(txt, _text, 13.5f * S);
+                using var strike = new SKPaint { IsAntialias = true, Color = Fg3, StrokeWidth = 1.2f * S };
+                _c.DrawLine(tx, midY, tx + w, midY, strike);
+            }
 
-            // Remove button.
-            Text(c, "\uE711", removeX, midY + 5 * scale, _icons, 12 * scale,
-                new SKColor(255, 255, 255, (byte)(a * 0.5f)), SKTextAlign.Center);
+            // Remove "x": revealed on row hover.
+            float show = Anim("task.x." + i, Hot(row) ? 1 : 0, 14);
+            if (show > 0.01f) Icon("\uE711", removeX, midY, 10.5f * S, White(0.6f * show));
+            AddRegion(new SKRect(removeX - 13 * S, midY - 13 * S, removeX + 13 * S, midY + 13 * S),
+                () => _act.RemoveTask(idx), radius: 13 * S);
 
-            int idx = i;
-            // Checkbox area toggles done; the rest of the row opens the editor.
-            var checkHit = new SKRect(rect.Left + padX, ry, cbX + 12 * scale, ry + rowH);
-            AddRegion(regions, checkHit, winX, winY, interactive, () => _actions.ToggleTask(idx));
-            var editHit = new SKRect(cbX + 12 * scale, ry, removeX - 12 * scale, ry + rowH);
-            AddRegion(regions, editHit, winX, winY, interactive, () => _actions.BeginEditTask(idx));
-            var removeHit = new SKRect(removeX - 11 * scale, ry, removeX + 11 * scale, ry + rowH);
-            AddRegion(regions, removeHit, winX, winY, interactive, () => _actions.RemoveTask(idx));
+            if (i < tasks.Count - 1)
+                Hline(tx, row.Right - 10 * S, row.Bottom);
         }
+
+        EndScroll(ViewKind.Tasks, list);
     }
 
-    // ---- inline task composer ----
-    private void DrawComposer(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
+    private void DrawComposer(SKRect b)
     {
         var comp = _state.Composer;
-        float padX = 16 * scale;
-        float left = rect.Left + padX;
-        float right = rect.Right - padX;
-        var labelColor = new SKColor(255, 255, 255, (byte)(a * 0.55f));
+        float padX = 20 * S;
+        float left = b.Left + padX, right = b.Right - padX;
 
-        float y = rect.Top + 12 * scale;
+        float y = b.Top + 18 * S;
+        Text(Loc.T(comp.EditIndex >= 0 ? "tab.tasks" : "tasks.new"), left, y + 12 * S, _display, 16 * S, Fg);
+        y += 26 * S;
 
-        // --- text field ---
-        float fieldH = 34 * scale;
+        // ---- text field ----
+        float fieldH = 40 * S;
         var field = new SKRect(left, y, right, y + fieldH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.10f)) })
-            c.DrawRoundRect(field, 9 * scale, 9 * scale, bg);
-        using (var border = new SKPaint
-        {
-            IsAntialias = true,
-            IsStroke = true,
-            StrokeWidth = 1.5f * scale,
-            Color = Accent.WithAlpha((byte)(a * 0.9f)),
-        })
-            c.DrawRoundRect(field, 9 * scale, 9 * scale, border);
+        RoundRect(field, 12 * S, White(0.08f));
+        using (var border = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.5f * S, Color = Accent })
+            _c.DrawRoundRect(field, 12 * S, 12 * S, border);
 
-        float tsize = 13.5f * scale;
-        float textBaseline = field.MidY + 4.5f * scale;
-        float textX = field.Left + 12 * scale;
+        float tsize = 14 * S;
+        float tbase = Base(field.MidY, 14);
+        float textX = field.Left + 14 * S;
         string content = comp.Text;
-        if (content.Length == 0)
-        {
-            Text(c, Loc.T("tasks.placeholder"), textX, textBaseline, _text, tsize,
-                new SKColor(255, 255, 255, (byte)(a * 0.4f)));
-        }
-        else
-        {
-            Text(c, content, textX, textBaseline, _text, tsize, new SKColor(245, 245, 247, a));
-        }
+        if (content.Length == 0) Text(Loc.T("tasks.placeholder"), textX, tbase, _text, tsize, Fg3);
+        else Text(content, textX, tbase, _text, tsize, Fg);
 
-        // Blinking caret.
-        if (((int)(_caretClock * 2) & 1) == 0)
+        if (((int)(_time * 2) & 1) == 0)
         {
             int caret = Math.Clamp(comp.Caret, 0, content.Length);
-            float caretX = textX + Measure(content[..caret], _text, tsize);
-            using var cp = new SKPaint { IsAntialias = true, Color = new SKColor(245, 245, 247, a), StrokeWidth = 1.5f * scale };
-            c.DrawLine(caretX, field.MidY - 9 * scale, caretX, field.MidY + 9 * scale, cp);
+            float cx = textX + Measure(content[..caret], _text, tsize);
+            using var cp = new SKPaint { IsAntialias = true, Color = Accent, StrokeWidth = 1.6f * S };
+            _c.DrawLine(cx, field.MidY - 10 * S, cx, field.MidY + 10 * S, cp);
         }
-        AddRegion(regions, field, winX, winY, interactive, () => { /* already focused */ });
+        _animating = true; // caret blink
+        y += fieldH + 14 * S;
 
-        y += fieldH + 12 * scale;
-
-        // --- date row ---
-        float h = 26 * scale;
-        Text(c, Loc.T("tasks.date"), left, y + h / 2f + 4 * scale, _text, 11.5f * scale, labelColor);
-        float rowX = left + 42 * scale;
-
+        // ---- date row ----
+        float h = 30 * S;
+        float labelW = 52 * S;
+        Text(Loc.T("tasks.date"), left, Base(y + h / 2, 12), _textSemi, 12 * S, Fg2);
+        float rx = left + labelW;
         if (!comp.HasDate)
         {
-            rowX += Chip(c, rowX, y, h, Loc.T("tasks.today"), false, a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerQuickDate(0)) + 7 * scale;
-            Chip(c, rowX, y, h, Loc.T("tasks.tomorrow"), false, a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerQuickDate(1));
+            rx += Chip(rx, y, h, Loc.T("tasks.today"), false, () => _act.ComposerQuickDate(0)) + 8 * S;
+            Chip(rx, y, h, Loc.T("tasks.tomorrow"), false, () => _act.ComposerQuickDate(1));
         }
         else
         {
-            // ‹ <date> › stepper, then a clear button.
-            float arrow = h;
-            SquareBtn(c, new SKRect(rowX, y, rowX + arrow, y + h), "\uE76B", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustDate(-1));
-            float dateW = 96 * scale;
-            var datePill = new SKRect(rowX + arrow + 4 * scale, y, rowX + arrow + 4 * scale + dateW, y + h);
-            using (var bg = new SKPaint { IsAntialias = true, Color = Accent.WithAlpha(a) })
-                c.DrawRoundRect(datePill, h / 2, h / 2, bg);
-            Text(c, FormatDate(comp.Date), datePill.MidX, datePill.MidY + 4 * scale, _textBold, 12 * scale,
-                new SKColor(11, 11, 13, a), SKTextAlign.Center);
-            float ax2 = datePill.Right + 4 * scale;
-            SquareBtn(c, new SKRect(ax2, y, ax2 + arrow, y + h), "\uE76C", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustDate(1));
-            float clearX = ax2 + arrow + 8 * scale;
-            SquareBtn(c, new SKRect(clearX, y, clearX + arrow, y + h), "\uE711", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerClearDate());
+            SquareBtn(new SKRect(rx, y, rx + h, y + h), "\uE76B", () => _act.ComposerAdjustDate(-1));
+            var pill = new SKRect(rx + h + 6 * S, y, rx + h + 6 * S + 108 * S, y + h);
+            RoundRect(pill, h / 2, Accent);
+            Text(FormatDate(comp.Date), pill.MidX, Base(pill.MidY, 12.5f), _textSemi, 12.5f * S, OnColor(Accent), SKTextAlign.Center);
+            float ax = pill.Right + 6 * S;
+            SquareBtn(new SKRect(ax, y, ax + h, y + h), "\uE76C", () => _act.ComposerAdjustDate(1));
+            SquareBtn(new SKRect(ax + h + 10 * S, y, ax + 2 * h + 10 * S, y + h), "\uE711", () => _act.ComposerClearDate());
         }
+        y += h + 12 * S;
 
-        y += h + 10 * scale;
-
-        // --- time row (only meaningful once a date exists) ---
-        Text(c, Loc.T("tasks.time"), left, y + h / 2f + 4 * scale, _text, 11.5f * scale, labelColor);
-        float trowX = left + 42 * scale;
+        // ---- time row ----
+        Text(Loc.T("tasks.time"), left, Base(y + h / 2, 12), _textSemi, 12 * S, Fg2);
+        float tx = left + labelW;
         if (!comp.HasDate)
         {
-            Text(c, "—", trowX, y + h / 2f + 4 * scale, _text, 12 * scale,
-                new SKColor(255, 255, 255, (byte)(a * 0.35f)));
+            Text("—", tx, Base(y + h / 2, 12.5f), _text, 12.5f * S, Fg3);
         }
         else if (!comp.HasTime)
         {
-            Chip(c, trowX, y, h, Loc.T("tasks.addtime"), false, a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerToggleTime());
+            Chip(tx, y, h, Loc.T("tasks.addtime"), false, () => _act.ComposerToggleTime());
         }
         else
         {
-            float arrow = h;
-            // Hour stepper.
-            SquareBtn(c, new SKRect(trowX, y, trowX + arrow, y + h), "\uE70E", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustHour(1));
-            SquareBtn(c, new SKRect(trowX, y + h + 3 * scale, trowX + arrow, y + 2 * h + 3 * scale), "\uE70D", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustHour(-1));
-            // The big HH:MM readout sits to the right of the steppers.
-            string clock = $"{comp.Hour:00}:{comp.Minute:00}";
-            float ttx = trowX + arrow + 10 * scale;
-            Text(c, clock, ttx, y + h + 4 * scale, _textBold, 20 * scale, new SKColor(245, 245, 247, a));
-            float minStepX = ttx + Measure(clock, _textBold, 20 * scale) + 12 * scale;
-            SquareBtn(c, new SKRect(minStepX, y, minStepX + arrow, y + h), "\uE70E", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustMinute(5));
-            SquareBtn(c, new SKRect(minStepX, y + h + 3 * scale, minStepX + arrow, y + 2 * h + 3 * scale), "\uE70D", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerAdjustMinute(-5));
-            float rmX = minStepX + arrow + 10 * scale;
-            SquareBtn(c, new SKRect(rmX, y + h / 2f, rmX + arrow, y + h / 2f + h), "\uE711", a, scale,
-                regions, winX, winY, interactive, () => _actions.ComposerToggleTime());
+            // [-] HH [+] : [-] MM [+]  [x]
+            float sh = h;
+            SquareBtn(new SKRect(tx, y, tx + sh, y + sh), "\uE738", () => _act.ComposerAdjustHour(-1));
+            string hh = $"{comp.Hour:00}";
+            Text(hh, tx + sh + 22 * S, Base(y + h / 2, 17), _display, 17 * S, Fg, SKTextAlign.Center);
+            float hx = tx + sh + 44 * S;
+            SquareBtn(new SKRect(hx, y, hx + sh, y + sh), "\uE710", () => _act.ComposerAdjustHour(1));
+            Text(":", hx + sh + 9 * S, Base(y + h / 2, 17), _display, 17 * S, Fg3, SKTextAlign.Center);
+            float mx = hx + sh + 18 * S;
+            SquareBtn(new SKRect(mx, y, mx + sh, y + sh), "\uE738", () => _act.ComposerAdjustMinute(-5));
+            Text($"{comp.Minute:00}", mx + sh + 22 * S, Base(y + h / 2, 17), _display, 17 * S, Fg, SKTextAlign.Center);
+            float mx2 = mx + sh + 44 * S;
+            SquareBtn(new SKRect(mx2, y, mx2 + sh, y + sh), "\uE710", () => _act.ComposerAdjustMinute(5));
+            SquareBtn(new SKRect(mx2 + sh + 10 * S, y, mx2 + 2 * sh + 10 * S, y + sh), "\uE711", () => _act.ComposerToggleTime());
         }
 
-        // --- action buttons pinned to the bottom ---
-        float btnH = 32 * scale;
-        float by = rect.Bottom - btnH - 4 * scale;
-        float gap = 10 * scale;
-        float btnW = (right - left - gap) / 2f;
-
-        var cancelBtn = new SKRect(left, by, left + btnW, by + btnH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.1f)) })
-            c.DrawRoundRect(cancelBtn, btnH / 2, btnH / 2, bg);
-        Text(c, Loc.T("tasks.cancel"), cancelBtn.MidX, cancelBtn.MidY + 4.5f * scale, _text, 13 * scale,
-            new SKColor(245, 245, 247, a), SKTextAlign.Center);
-        AddRegion(regions, cancelBtn, winX, winY, interactive, () => _actions.ComposerCancel());
+        // ---- actions ----
+        float btnH = 38 * S;
+        float by = b.Bottom - btnH - 8 * S;
+        float gap = 10 * S;
+        float bw = (right - left - gap) / 2f;
+        var cancel = new SKRect(left, by, left + bw, by + btnH);
+        RoundRect(cancel, btnH / 2, White(0.1f));
+        Text(Loc.T("tasks.cancel"), cancel.MidX, Base(cancel.MidY, 13.5f), _textSemi, 13.5f * S, Fg, SKTextAlign.Center);
+        AddRegion(cancel, () => _act.ComposerCancel());
 
         bool canSave = comp.Text.Trim().Length > 0;
-        var saveBtn = new SKRect(left + btnW + gap, by, right, by + btnH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = Accent.WithAlpha(canSave ? a : (byte)(a * 0.4f)) })
-            c.DrawRoundRect(saveBtn, btnH / 2, btnH / 2, bg);
-        Text(c, Loc.T("tasks.save"), saveBtn.MidX, saveBtn.MidY + 4.5f * scale, _textBold, 13 * scale,
-            new SKColor(11, 11, 13, a), SKTextAlign.Center);
-        if (canSave)
-            AddRegion(regions, saveBtn, winX, winY, interactive, () => _actions.ComposerCommit());
+        var save = new SKRect(left + bw + gap, by, right, by + btnH);
+        RoundRect(save, btnH / 2, canSave ? Accent : Accent.WithAlpha(90));
+        Text(Loc.T("tasks.save"), save.MidX, Base(save.MidY, 13.5f), _textSemi, 13.5f * S, OnColor(Accent), SKTextAlign.Center);
+        if (canSave) AddRegion(save, () => _act.ComposerCommit(), dark: true);
     }
 
-    /// <summary>A small square icon button used by the composer steppers.</summary>
-    private void SquareBtn(SKCanvas c, SKRect r, string glyph, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive, Action onClick)
-    {
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.12f)) })
-            c.DrawRoundRect(r, 7 * scale, 7 * scale, bg);
-        Text(c, glyph, r.MidX, r.MidY + 4.5f * scale, _icons, 12 * scale,
-            new SKColor(245, 245, 247, a), SKTextAlign.Center);
-        AddRegion(regions, r, winX, winY, interactive, onClick);
-    }
+    // =====================================================================
+    // Agenda
+    // =====================================================================
 
-    /// <summary>A pill-shaped text chip. Returns its width.</summary>
-    private float Chip(SKCanvas c, float x, float y, float h, string label, bool active, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive, Action onClick)
+    private void DrawAgenda(SKRect b)
     {
-        float w = Measure(label, _text, 12 * scale) + 22 * scale;
-        var r = new SKRect(x, y, x + w, y + h);
-        using (var bg = new SKPaint
+        float padX = 20 * S;
+        var cal = _state.Calendar;
+        var now = DateTime.Now;
+
+        float headY = b.Top + 30 * S;
+        Text(Loc.T("tab.agenda"), b.Left + padX, headY, _display, 17 * S, Fg);
+        Text(FormatLongDate(now), b.Right - padX, headY, _textSemi, 12 * S, Fg2, SKTextAlign.Right);
+
+        var list = new SKRect(b.Left, headY + 12 * S, b.Right, b.Bottom);
+
+        if (cal.Status == CalendarStatus.NotConfigured)
         {
-            IsAntialias = true,
-            Color = active ? Accent.WithAlpha(a) : new SKColor(255, 255, 255, (byte)(a * 0.1f)),
-        })
-            c.DrawRoundRect(r, h / 2, h / 2, bg);
-        Text(c, label, r.MidX, r.MidY + 4.5f * scale, _text, 12 * scale,
-            active ? new SKColor(11, 11, 13, a) : new SKColor(255, 255, 255, (byte)(a * 0.85f)),
-            SKTextAlign.Center);
-        AddRegion(regions, r, winX, winY, interactive, onClick);
-        return w;
-    }
-
-    /// <summary>Friendly relative date label (Today / Tomorrow / "ddd, d MMM").</summary>
-    private static string FormatDate(DateTime d)
-    {
-        var today = DateTime.Today;
-        if (d.Date == today) return Loc.T("date.today");
-        if (d.Date == today.AddDays(1)) return Loc.T("date.tomorrow");
-        if (d.Date == today.AddDays(-1)) return Loc.T("date.yesterday");
-        var ci = Loc.Lang == AppLanguage.English ? CultureInfo.GetCultureInfo("en-US")
-                                                 : CultureInfo.GetCultureInfo("pt-BR");
-        return d.ToString("ddd, d MMM", ci);
-    }
-
-    /// <summary>Compact due label for a task row, e.g. "Hoje 14:30" or "12 jun".</summary>
-    private static string FormatDue(TaskItem item)
-    {
-        if (item.DueAt is not { } d) return "";
-        string date = FormatDate(d);
-        return item.HasTime ? $"{date} {d:HH:mm}" : date;
-    }
-
-    private void DrawSettings(SKCanvas c, SKRect rect, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
-    {
-        float padX = 18 * scale;
-        var labelColor = new SKColor(255, 255, 255, (byte)(a * 0.55f));
-
-        // Clamp the live scroll offset to what the previous frame measured, then
-        // draw the whole list translated by it, clipped to the body.
-        float scroll = Math.Clamp(_state.SettingsScroll, 0f, _settingsMaxScroll);
-        _state.SettingsScroll = scroll;
-
-        var clip = new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        c.Save();
-        c.ClipRect(clip);
-        _regionClip = clip;
-
-        float startY = rect.Top + 22 * scale;
-        float y = startY - scroll;
-
-        // Screen position
-        Text(c, Loc.T("settings.position"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var sides = new[] { IslandSide.Left, IslandSide.Center, IslandSide.Right };
-        var sideLabels = new[] { Loc.T("pos.Left"), Loc.T("pos.Center"), Loc.T("pos.Right") };
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, sideLabels,
-            i => sides[i] == _state.Settings.Position, i => _actions.SetPosition(sides[i]));
-
-        // Language
-        y += 16 * scale;
-        Text(c, Loc.T("settings.language"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var langs = new[] { AppLanguage.Portuguese, AppLanguage.English };
-        var langLabels = new[] { "Português", "English" };
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, langLabels,
-            i => langs[i] == _state.Settings.Language, i => _actions.SetLanguage(langs[i]));
-
-        // Accent color
-        y += 16 * scale;
-        Text(c, Loc.T("settings.accent"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 14 * scale;
-        y = DrawColorRow(c, rect, y, a, scale, regions, winX, winY, interactive);
-
-        // Visible tabs
-        y += 18 * scale;
-        Text(c, Loc.T("settings.tabs"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var toggleable = AppSettings.ToggleableTabs;
-        var tabLabels = new string[toggleable.Length];
-        for (int i = 0; i < toggleable.Length; i++)
-            tabLabels[i] = Loc.T("tab." + toggleable[i].ToString().ToLowerInvariant());
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, tabLabels,
-            i => _state.Settings.EnabledTabs.Contains(toggleable[i]),
-            i => _actions.ToggleTab(toggleable[i]));
-
-        // Expand mode (click vs hover)
-        y += 16 * scale;
-        Text(c, Loc.T("settings.expandmode"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var modes = new[] { ExpandMode.Click, ExpandMode.Hover };
-        var modeLabels = new[] { Loc.T("expandmode.Click"), Loc.T("expandmode.Hover") };
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, modeLabels,
-            i => modes[i] == _state.Settings.ExpandMode, i => _actions.SetExpandMode(modes[i]));
-
-        // Start with Windows
-        y += 16 * scale;
-        Text(c, Loc.T("settings.startup"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var onoff = new[] { Loc.T("common.on"), Loc.T("common.off") };
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, onoff,
-            i => (i == 0) == _state.Settings.StartWithWindows,
-            i => _actions.SetStartWithWindows(i == 0));
-
-        // Active alerts (each can be silenced)
-        y += 16 * scale;
-        Text(c, Loc.T("settings.alerts"), rect.Left + padX, y, _text, 11.5f * scale, labelColor);
-        y += 12 * scale;
-        var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection };
-        var kindLabels = new[]
-        {
-            Loc.T("alert.volume"), Loc.T("alert.brightness"),
-            Loc.T("alert.battery"), Loc.T("alert.connection"),
-        };
-        y = DrawChipRow(c, rect, y, a, scale, regions, winX, winY, interactive, kindLabels,
-            i => IsAlertOn(kinds[i]), i => _actions.ToggleAlert(kinds[i]));
-
-        // Test notification button (full-width). Lets the user preview how an
-        // incoming notification looks on the collapsed island.
-        y += 16 * scale;
-        float btnH = 30 * scale;
-        var testBtn = new SKRect(rect.Left + padX, y, rect.Right - padX, y + btnH);
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.1f)) })
-            c.DrawRoundRect(testBtn, btnH / 2, btnH / 2, bg);
-        float iconW = Measure("\uE7ED", _icons, 13 * scale);
-        string label = Loc.T("settings.testnotif");
-        float labelW = Measure(label, _text, 12.5f * scale);
-        float blockX = testBtn.MidX - (iconW + 7 * scale + labelW) / 2f;
-        Text(c, "\uE7ED", blockX, testBtn.MidY + 4.5f * scale, _icons, 13 * scale, Accent.WithAlpha(a));
-        Text(c, label, blockX + iconW + 7 * scale, testBtn.MidY + 4.5f * scale, _text, 12.5f * scale,
-            new SKColor(245, 245, 247, a));
-        AddRegion(regions, testBtn, winX, winY, interactive, () => _actions.TestNotification());
-
-        // Measure the natural content height to bound scrolling next frame.
-        float naturalBottom = (y + btnH) + scroll;
-        float bottomPad = 12 * scale;
-        _settingsMaxScroll = Math.Max(0f, naturalBottom + bottomPad - rect.Bottom);
-
-        _regionClip = null;
-        c.Restore();
-
-        // Slim scroll indicator on the right edge (non-interactive).
-        if (_settingsMaxScroll > 0.5f)
-        {
-            float trackTop = rect.Top + 30 * scale;
-            float trackBottom = rect.Bottom - 8 * scale;
-            float trackH = trackBottom - trackTop;
-            float visible = rect.Height;
-            float content = visible + _settingsMaxScroll;
-            float thumbH = Math.Max(22 * scale, trackH * visible / content);
-            float tprog = scroll / _settingsMaxScroll;
-            float thumbY = trackTop + (trackH - thumbH) * tprog;
-            float sx = rect.Right - 6 * scale;
-            using var tp = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.22f)) };
-            c.DrawRoundRect(new SKRect(sx - 1.5f * scale, thumbY, sx + 1.5f * scale, thumbY + thumbH),
-                1.5f * scale, 1.5f * scale, tp);
+            Icon("\uE787", b.MidX, list.Top + 40 * S, 26 * S, Accent);
+            Text(Loc.T("agenda.notconfigured"), b.MidX, list.Top + 78 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            string lbl = Loc.T("tab.settings");
+            float w = Measure(lbl, _textSemi, 12.5f * S) + 32 * S;
+            var btn = new SKRect(b.MidX - w / 2, list.Top + 96 * S, b.MidX + w / 2, list.Top + 128 * S);
+            RoundRect(btn, btn.Height / 2, Accent);
+            Text(lbl, btn.MidX, Base(btn.MidY, 12.5f), _textSemi, 12.5f * S, OnColor(Accent), SKTextAlign.Center);
+            AddRegion(btn, () => _act.SelectView(ViewKind.Settings), dark: true);
+            return;
         }
+        if (cal.Status == CalendarStatus.Loading)
+        {
+            Icon("\uE895", b.MidX, list.Top + 46 * S, 22 * S, Fg3);
+            Text(Loc.T("agenda.loading"), b.MidX, list.Top + 82 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            return;
+        }
+        if (cal.Status == CalendarStatus.Error)
+        {
+            Icon("\uE7BA", b.MidX, list.Top + 46 * S, 22 * S, Danger);
+            Text(Loc.T("agenda.error"), b.MidX, list.Top + 82 * S, _textSemi, 12.5f * S, Fg, SKTextAlign.Center);
+            if (!string.IsNullOrEmpty(cal.Error))
+                Text(Truncate(cal.Error, _text, 11 * S, b.Width - 50 * S), b.MidX, list.Top + 100 * S, _text, 11 * S, Fg3, SKTextAlign.Center);
+            return;
+        }
+
+        var events = cal.Events.Where(ev => ev.End > now).ToList();
+        if (events.Count == 0)
+        {
+            Icon("\uE787", b.MidX, list.Top + 46 * S, 24 * S, Fg3);
+            Text(Loc.T("agenda.empty"), b.MidX, list.Top + 82 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            return;
+        }
+
+        float rowH = 48 * S, dayH = 28 * S;
+        // Measure content height first (day headers + rows).
+        float contentH = 0;
+        DateTime? day = null;
+        foreach (var ev in events)
+        {
+            var d = ev.AllDay && ev.Start < now.Date ? now.Date : ev.Start.Date;
+            if (day != d) { contentH += dayH; day = d; }
+            contentH += rowH;
+        }
+
+        float scroll = BeginScroll(ViewKind.Agenda, list, contentH + 8 * S);
+        float y = list.Top - scroll;
+        day = null;
+        var next = cal.NextTimed(now);
+
+        foreach (var ev in events)
+        {
+            var d = ev.AllDay && ev.Start < now.Date ? now.Date : ev.Start.Date;
+            if (day != d)
+            {
+                day = d;
+                Text(FormatDate(d).ToUpperInvariant(), b.Left + padX, y + 19 * S, _textSemi, 10.5f * S, Fg3);
+                y += dayH;
+            }
+            if (y + rowH >= list.Top && y <= list.Bottom)
+                DrawEventRow(new SKRect(b.Left + 12 * S, y, b.Right - 12 * S, y + rowH), ev, now, ev == next);
+            y += rowH;
+        }
+
+        EndScroll(ViewKind.Agenda, list);
     }
 
-    /// <summary>Whether the given system-alert category is currently enabled.</summary>
+    private void DrawEventRow(SKRect row, CalendarEvent ev, DateTime now, bool isNext)
+    {
+        bool ongoing = ev.IsOngoing(now);
+        if (ongoing || isNext) RoundRect(SKRect.Inflate(row, 0, -3 * S), 12 * S, White(ongoing ? 0.07f : 0.045f));
+
+        float x = row.Left + 10 * S;
+        var bar = new SKRect(x, row.MidY - 14 * S, x + 3.5f * S, row.MidY + 14 * S);
+        RoundRect(bar, 2 * S, ev.AllDay ? Accent.WithAlpha(120) : Accent);
+
+        float tx = bar.Right + 10 * S;
+        float timeW = 46 * S;
+        if (ev.AllDay)
+        {
+            Text(Loc.T("agenda.allday"), tx, Base(row.MidY, 11), _textSemi, 11 * S, Fg2);
+        }
+        else
+        {
+            Text(ev.Start.ToString("HH:mm"), tx, row.MidY - 1 * S, _display, 13 * S, Fg);
+            Text(ev.End.ToString("HH:mm"), tx, row.MidY + 14 * S, _text, 10.5f * S, Fg3);
+        }
+
+        float cx = tx + timeW + 6 * S;
+        float right = row.Right - 10 * S;
+
+        // Right badge: "Now" / "in 25 min".
+        string? badge = null;
+        if (ongoing && !ev.AllDay) badge = Loc.T("agenda.now");
+        else if (isNext && ev.Start - now < TimeSpan.FromHours(12)) badge = FormatSpan(ev.Start - now);
+        if (badge != null)
+        {
+            float bw = Measure(badge, _textSemi, 10.5f * S) + 16 * S;
+            var br = new SKRect(right - bw, row.MidY - 10 * S, right, row.MidY + 10 * S);
+            RoundRect(br, br.Height / 2, ongoing ? Accent : Accent.WithAlpha(46));
+            Text(badge, br.MidX, Base(br.MidY, 10.5f), _textSemi, 10.5f * S, ongoing ? OnColor(Accent) : Accent, SKTextAlign.Center);
+            right = br.Left - 8 * S;
+        }
+
+        bool hasLoc = !string.IsNullOrEmpty(ev.Location);
+        float max = right - cx;
+        Text(Truncate(ev.Title, _textSemi, 13 * S, max), cx, hasLoc ? row.MidY - 1 * S : Base(row.MidY, 13), _textSemi, 13 * S, Fg);
+        if (hasLoc)
+            Text(Truncate(ev.Location, _text, 10.5f * S, max), cx, row.MidY + 14 * S, _text, 10.5f * S, Fg2);
+    }
+
+    // =====================================================================
+    // System monitor
+    // =====================================================================
+
+    private static readonly SKColor RamColor = new(100, 210, 255);
+    private static readonly SKColor NetColor = new(48, 209, 88);
+
+    private void DrawMonitor(SKRect b)
+    {
+        var m = _state.Monitor;
+        float pad = 14 * S, gap = 8 * S;
+        float top = b.Top + 14 * S, bottom = b.Bottom - 4 * S;
+        float cw = (b.Width - pad * 2 - gap * 2) / 3f;
+
+        var c1 = new SKRect(b.Left + pad, top, b.Left + pad + cw, bottom);
+        var c2 = new SKRect(c1.Right + gap, top, c1.Right + gap + cw, bottom);
+        var c3 = new SKRect(c2.Right + gap, top, b.Right - pad, bottom);
+
+        float cpu = Anim("mon.cpu", m.CpuPercent, 6);
+        float ram = Anim("mon.ram", m.RamPercent, 6);
+
+        MonitorCard(c1, Loc.T("monitor.cpu"), m.HasData ? $"{Math.Round(cpu)}%" : "—", null,
+            m.CpuHistory, 100f, Accent, null, null);
+        MonitorCard(c2, Loc.T("monitor.ram"), m.HasData ? $"{Math.Round(ram)}%" : "—",
+            m.HasData ? $"{m.RamUsedGb:0.0} / {m.RamTotalGb:0} GB" : null,
+            m.RamHistory, 100f, RamColor, null, null);
+
+        float netMax = 64 * 1024; // keep idle noise from filling the chart
+        foreach (var v in m.DownHistory) netMax = Math.Max(netMax, v);
+        foreach (var v in m.UpHistory) netMax = Math.Max(netMax, v);
+        MonitorCard(c3, Loc.T("monitor.net"),
+            m.HasData ? "\u2193 " + MonitorService.FormatRate(m.NetDownBps) : "—",
+            m.HasData ? "\u2191 " + MonitorService.FormatRate(m.NetUpBps) : null,
+            m.DownHistory, netMax, NetColor, m.UpHistory, White(0.45f), smallValue: true);
+    }
+
+    private void MonitorCard(SKRect r, string label, string value, string? sub,
+        float[] history, float max, SKColor color, float[]? history2, SKColor? color2, bool smallValue = false)
+    {
+        RoundRect(r, 16 * S, Surface);
+        float x = r.Left + 12 * S;
+        Text(label, x, r.Top + 22 * S, _textSemi, 11 * S, Fg2);
+        float vs = smallValue ? 14 : 22;
+        Text(Truncate(value, _display, vs * S, r.Width - 20 * S), x, r.Top + (smallValue ? 46 : 52) * S, _display, vs * S, Fg);
+        if (sub != null)
+            Text(Truncate(sub, _text, 10.5f * S, r.Width - 20 * S), x, r.Top + (smallValue ? 64 : 70) * S, _text, 10.5f * S, Fg3);
+
+        var chart = new SKRect(r.Left + 1 * S, r.Top + 82 * S, r.Right - 1 * S, r.Bottom - 1 * S);
+        _c.Save();
+        _c.ClipRoundRect(new SKRoundRect(new SKRect(r.Left, r.Top, r.Right, r.Bottom), 16 * S, 16 * S), SKClipOperation.Intersect, true);
+        if (history2 != null && color2 is { } c2) Sparkline(chart, history2, max, c2, fill: false);
+        Sparkline(chart, history, max, color, fill: true);
+        _c.Restore();
+    }
+
+    private void Sparkline(SKRect area, float[] data, float max, SKColor color, bool fill)
+    {
+        if (data.Length < 2 || max <= 0) return;
+        using var path = new SKPath();
+        float step = area.Width / (data.Length - 1);
+        for (int i = 0; i < data.Length; i++)
+        {
+            float v = Clamp01(data[i] / max);
+            float px = area.Left + i * step;
+            float py = area.Bottom - 6 * S - v * (area.Height - 12 * S);
+            if (i == 0) path.MoveTo(px, py); else path.LineTo(px, py);
+        }
+
+        if (fill)
+        {
+            using var area2 = new SKPath(path);
+            area2.LineTo(area.Right, area.Bottom);
+            area2.LineTo(area.Left, area.Bottom);
+            area2.Close();
+            using var fp = new SKPaint { IsAntialias = true };
+            fp.Shader = SKShader.CreateLinearGradient(new SKPoint(0, area.Top), new SKPoint(0, area.Bottom),
+                new[] { color.WithAlpha(90), color.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            _c.DrawPath(area2, fp);
+        }
+        using var sp = new SKPaint
+        {
+            IsAntialias = true, IsStroke = true, StrokeWidth = 1.6f * S, Color = color,
+            StrokeJoin = SKStrokeJoin.Round, StrokeCap = SKStrokeCap.Round,
+        };
+        _c.DrawPath(path, sp);
+    }
+
+    // =====================================================================
+    // Clipboard history
+    // =====================================================================
+
+    private void DrawClipboard(SKRect b)
+    {
+        float padX = 20 * S;
+        var items = _state.Clipboard.Items;
+
+        float headY = b.Top + 30 * S;
+        Text(Loc.T("tab.clipboard"), b.Left + padX, headY, _display, 17 * S, Fg);
+        float tw = Measure(Loc.T("tab.clipboard"), _display, 17 * S);
+        string mode = Loc.T(_state.Settings.ClipboardPersist ? "clip.disk" : "clip.memory");
+        Text(mode, b.Left + padX + tw + 10 * S, headY, _text, 11 * S, Fg3);
+
+        if (items.Count > 0)
+        {
+            string clr = Loc.T("clip.clear");
+            float cw = Measure(clr, _textSemi, 12 * S) + 22 * S;
+            var btn = new SKRect(b.Right - padX - cw, headY - 18 * S, b.Right - padX, headY + 6 * S);
+            RoundRect(btn, btn.Height / 2, White(0.08f));
+            Text(clr, btn.MidX, Base(btn.MidY, 12), _textSemi, 12 * S, Fg, SKTextAlign.Center);
+            AddRegion(btn, () => _act.ClearClips());
+        }
+
+        var list = new SKRect(b.Left, headY + 12 * S, b.Right, b.Bottom);
+        if (items.Count == 0)
+        {
+            Icon("\uE77F", b.MidX, list.Top + 46 * S, 26 * S, Fg3);
+            Text(Loc.T("clip.empty"), b.MidX, list.Top + 84 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            return;
+        }
+
+        float rowH = 46 * S;
+        float scroll = BeginScroll(ViewKind.Clipboard, list, items.Count * rowH + 8 * S);
+        float y = list.Top - scroll;
+
+        for (int i = 0; i < items.Count; i++, y += rowH)
+        {
+            if (y + rowH < list.Top || y > list.Bottom) continue;
+            var item = items[i];
+            var row = new SKRect(b.Left + 10 * S, y + 2 * S, b.Right - 10 * S, y + rowH - 2 * S);
+            int idx = i;
+
+            AddRegion(new SKRect(row.Left, row.Top, row.Right - 36 * S, row.Bottom), () => _act.CopyClip(idx), radius: 12 * S);
+
+            float x = row.Left + 12 * S;
+            if (i == 0) Circle(x, row.MidY - 6 * S, 3 * S, Accent);
+            float tx = x + 12 * S;
+            float removeX = row.Right - 16 * S;
+            float max = removeX - 18 * S - tx;
+            string preview = OneLine(item.Text);
+            Text(Truncate(preview, _text, 13 * S, max), tx, row.MidY - 2 * S, _text, 13 * S, Fg);
+            string meta = Ago(item.CopiedAt);
+            if (item.Text.Length > 60) meta += $" · {item.Text.Length} chars";
+            Text(meta, tx, row.MidY + 13 * S, _text, 10.5f * S, Fg3);
+
+            float show = Anim("clip.x." + i, Hot(row) ? 1 : 0, 14);
+            if (show > 0.01f) Icon("\uE711", removeX, row.MidY, 10.5f * S, White(0.6f * show));
+            AddRegion(new SKRect(removeX - 13 * S, row.MidY - 13 * S, removeX + 13 * S, row.MidY + 13 * S),
+                () => _act.RemoveClip(idx), radius: 13 * S);
+
+            if (i < items.Count - 1) Hline(tx, row.Right - 10 * S, y + rowH);
+        }
+
+        EndScroll(ViewKind.Clipboard, list);
+    }
+
+    // =====================================================================
+    // Settings
+    // =====================================================================
+
+    private const float RowH = 42;
+
+    private void DrawSettings(SKRect b)
+    {
+        var st = _state.Settings;
+        var list = new SKRect(b.Left, b.Top + 6 * S, b.Right, b.Bottom);
+        float scroll = BeginScroll(ViewKind.Settings, list, _settingsContentH);
+        float y = list.Top - scroll + 8 * S;
+        float startY = y;
+        float rowH = RowH * S;
+
+        // ---- Appearance ----
+        y = SectionHeader(Loc.T("section.appearance"), y, b);
+        var card = Card(y, rowH * 4, b);
+        SwatchRow(card, y);
+        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        SwitchRow(card, y, Loc.T("settings.artcolor"), st.UseArtColor, () => _act.SetUseArtColor(!st.UseArtColor), "sw.art");
+        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        var langs = new[] { AppLanguage.Portuguese, AppLanguage.English };
+        SegmentRow(card, y, Loc.T("settings.language"), new[] { "PT", "EN" },
+            Array.IndexOf(langs, st.Language), i => _act.SetLanguage(langs[i]), "seg.lang");
+        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        var sides = new[] { IslandSide.Left, IslandSide.Center, IslandSide.Right };
+        SegmentRow(card, y, Loc.T("settings.position"),
+            new[] { Loc.T("pos.Left"), Loc.T("pos.Center"), Loc.T("pos.Right") },
+            Array.IndexOf(sides, st.Position), i => _act.SetPosition(sides[i]), "seg.pos");
+        y += rowH;
+
+        // ---- Behavior ----
+        y = SectionHeader(Loc.T("section.behavior"), y + 14 * S, b);
+        card = Card(y, rowH * 2, b);
+        var modes = new[] { ExpandMode.Click, ExpandMode.Hover };
+        SegmentRow(card, y, Loc.T("settings.expandmode"),
+            new[] { Loc.T("expandmode.Click"), Loc.T("expandmode.Hover") },
+            Array.IndexOf(modes, st.ExpandMode), i => _act.SetExpandMode(modes[i]), "seg.expand");
+        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        SwitchRow(card, y, Loc.T("settings.startup"), st.StartWithWindows,
+            () => _act.SetStartWithWindows(!st.StartWithWindows), "sw.startup");
+        y += rowH;
+
+        // ---- Tabs ----
+        y = SectionHeader(Loc.T("section.tabs"), y + 14 * S, b);
+        y = TabChips(y, b);
+
+        // ---- Alerts ----
+        y = SectionHeader(Loc.T("section.alerts"), y + 14 * S, b);
+        var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection };
+        string[] kindKeys = { "alert.volume", "alert.brightness", "alert.battery", "alert.connection" };
+        string[] kindIcons = { "\uE767", "\uE706", "\uE83F", "\uE701" };
+        card = Card(y, rowH * kinds.Length, b);
+        for (int i = 0; i < kinds.Length; i++)
+        {
+            var k = kinds[i];
+            SwitchRow(card, y, Loc.T(kindKeys[i]), IsAlertOn(k), () => _act.ToggleAlert(k), "sw.alert." + k, kindIcons[i]);
+            y += rowH;
+            if (i < kinds.Length - 1) Hline(card.Left + 44 * S, card.Right, y);
+        }
+
+        // ---- Calendar ----
+        y = SectionHeader(Loc.T("section.calendar"), y + 14 * S, b);
+        bool connected = !string.IsNullOrWhiteSpace(st.CalendarUrl);
+        if (connected)
+        {
+            card = Card(y, rowH * 3, b);
+            var cal = _state.Calendar;
+            string status = cal.Status switch
+            {
+                CalendarStatus.Ok => cal.LastSync.ToString("HH:mm"),
+                CalendarStatus.Loading => Loc.T("agenda.loading"),
+                CalendarStatus.Error => Loc.T("update.failed"),
+                _ => "",
+            };
+            Icon("\uE787", card.Left + 24 * S, y + rowH / 2, 13 * S, Accent);
+            Text(Loc.T("settings.cal.connected"), card.Left + 44 * S, Base(y + rowH / 2, 13), _text, 13 * S, Fg);
+            Text(status, card.Right - 14 * S, Base(y + rowH / 2, 12), _text, 12 * S,
+                cal.Status == CalendarStatus.Error ? Danger : Fg3, SKTextAlign.Right);
+            y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+            SwitchRow(card, y, Loc.T("settings.cal.reminders"), st.CalendarReminders,
+                () => _act.SetCalendarReminders(!st.CalendarReminders), "sw.calrem");
+            y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+            ButtonRow(card, y, Loc.T("settings.cal.remove"), Danger, () => _act.DisconnectCalendar());
+            y += rowH;
+        }
+        else
+        {
+            var lines = Wrap(Loc.T("settings.cal.help"), _text, 11.5f * S, b.Width - 64 * S);
+            float helpH = (14 + lines.Count * 16) * S;
+            card = Card(y, helpH + rowH, b);
+            float ly = y + 22 * S;
+            foreach (var line in lines) { Text(line, card.Left + 14 * S, ly, _text, 11.5f * S, Fg2); ly += 16 * S; }
+            y += helpH; Hline(card.Left + 14 * S, card.Right, y);
+            ButtonRow(card, y, Loc.T("settings.cal.paste"), Accent, () => _act.PasteCalendarUrl(), "\uE71B");
+            y += rowH;
+        }
+
+        // ---- Clipboard ----
+        y = SectionHeader(Loc.T("section.clipboard"), y + 14 * S, b);
+        card = Card(y, rowH, b);
+        SwitchRow(card, y, Loc.T("settings.clippersist"), st.ClipboardPersist,
+            () => _act.SetClipboardPersist(!st.ClipboardPersist), "sw.clip");
+        y += rowH;
+
+        // ---- Test ----
+        y += 14 * S;
+        card = Card(y, rowH, b);
+        ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), "\uE7ED");
+        y += rowH + 12 * S;
+
+        _settingsContentH = y - startY + 8 * S;
+        EndScroll(ViewKind.Settings, list);
+    }
+
+    private float _settingsContentH = 900;
+
+    private float SectionHeader(string title, float y, SKRect b)
+    {
+        Text(title.ToUpperInvariant(), b.Left + 30 * S, y + 14 * S, _textSemi, 10.5f * S, Fg3);
+        return y + 22 * S;
+    }
+
+    private SKRect Card(float y, float h, SKRect b)
+    {
+        var r = new SKRect(b.Left + 16 * S, y, b.Right - 16 * S, y + h);
+        RoundRect(r, 14 * S, Surface);
+        return r;
+    }
+
+    private SKRect RowRect(SKRect card, float y) => new(card.Left, y, card.Right, y + RowH * S);
+
+    private void SwitchRow(SKRect card, float y, string label, bool on, Action toggle, string key, string? icon = null)
+    {
+        var row = RowRect(card, y);
+        float x = card.Left + 14 * S;
+        if (icon != null)
+        {
+            Icon(icon, x + 10 * S, row.MidY, 13 * S, Fg2);
+            x += 30 * S;
+        }
+        Text(label, x, Base(row.MidY, 13), _text, 13 * S, Fg);
+        Switch(card.Right - 14 * S, row.MidY, on, key);
+        AddRegion(SKRect.Inflate(row, -4 * S, -3 * S), toggle, radius: 10 * S);
+    }
+
+    private void SegmentRow(SKRect card, float y, string label, string[] options, int selected,
+        Action<int> pick, string key)
+    {
+        var row = RowRect(card, y);
+        Text(label, card.Left + 14 * S, Base(row.MidY, 13), _text, 13 * S, Fg);
+        float segW = 0;
+        foreach (var o in options) segW = Math.Max(segW, Measure(o, _textSemi, 11.5f * S));
+        segW = (segW + 20 * S) * options.Length;
+        var seg = new SKRect(card.Right - 10 * S - segW, row.MidY - 14 * S, card.Right - 10 * S, row.MidY + 14 * S);
+        Segmented(seg, options, Math.Max(0, selected), pick, key, Accent);
+    }
+
+    private void ButtonRow(SKRect card, float y, string label, SKColor color, Action onClick, string? icon = null)
+    {
+        var row = RowRect(card, y);
+        float lw = Measure(label, _textSemi, 13 * S);
+        float iw = icon != null ? 20 * S : 0;
+        float x = row.MidX - (lw + iw) / 2;
+        if (icon != null) Icon(icon, x + 6 * S, row.MidY, 13 * S, color);
+        Text(label, x + iw, Base(row.MidY, 13), _textSemi, 13 * S, color);
+        AddRegion(SKRect.Inflate(row, -4 * S, -3 * S), onClick, radius: 10 * S);
+    }
+
+    private void SwatchRow(SKRect card, float y)
+    {
+        var row = RowRect(card, y);
+        Text(Loc.T("settings.accent"), card.Left + 14 * S, Base(row.MidY, 13), _text, 13 * S, Fg);
+
+        var palette = AppSettings.AccentPalette;
+        float r = 9 * S, gap = 8 * S;
+        int count = palette.Length + 1;
+        float x = card.Right - 14 * S - (count * r * 2 + (count - 1) * gap) + r;
+        int current = _state.Settings.AccentArgb;
+
+        void Swatch(SKColor fill, bool selected, Action onClick, bool plus)
+        {
+            float sel = Anim("swatch." + (int)(x / S), selected ? 1 : 0, 16);
+            if (sel > 0.01f)
+                using (var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 2 * S, Color = White(sel) })
+                    _c.DrawCircle(x, row.MidY, r + 3 * S, ring);
+            Circle(x, row.MidY, r - sel * 1.5f * S, fill);
+            if (plus) Icon("\uE710", x, row.MidY, 9 * S, Fg);
+            AddRegion(new SKRect(x - r - 4 * S, row.MidY - r - 4 * S, x + r + 4 * S, row.MidY + r + 4 * S), onClick, radius: r + 4 * S);
+            x += r * 2 + gap;
+        }
+
+        foreach (var argb in palette)
+        {
+            int picked = argb;
+            Swatch((SKColor)(uint)argb, argb == current, () => _act.SetAccent(picked), false);
+        }
+        bool custom = Array.IndexOf(palette, current) < 0;
+        Swatch(custom ? (SKColor)(uint)current : White(0.14f), custom, () => _act.PickCustomAccent(), !custom);
+    }
+
+    /// <summary>Wrapping multi-select chips (one per tab). Returns the bottom Y.</summary>
+    private float TabChips(float y, SKRect b)
+    {
+        var tabs = AppSettings.ToggleableTabs;
+        float left = b.Left + 16 * S, right = b.Right - 16 * S;
+        float chipH = 30 * S, gap = 6 * S;
+
+        // Measure rows first to size the card.
+        var widths = tabs.Select(t => Measure(TabLabel(t), _textSemi, 12 * S) + 40 * S).ToArray();
+        int rows = 1; float cx = left + 10 * S;
+        foreach (var w in widths)
+        {
+            if (cx + w > right - 10 * S) { rows++; cx = left + 10 * S; }
+            cx += w + gap;
+        }
+        float cardH = rows * chipH + (rows - 1) * gap + 20 * S;
+        Card(y, cardH, b);
+
+        float x = left + 10 * S, cy = y + 10 * S;
+        for (int i = 0; i < tabs.Length; i++)
+        {
+            var t = tabs[i];
+            if (x + widths[i] > right - 10 * S) { x = left + 10 * S; cy += chipH + gap; }
+            var chip = new SKRect(x, cy, x + widths[i], cy + chipH);
+            bool on = _state.Settings.EnabledTabs.Contains(t);
+            float a = Anim("tabchip." + t, on ? 1 : 0, 16);
+            RoundRect(chip, chipH / 2, Lerp(White(0.06f), Accent.WithAlpha(60), a));
+            var col = Lerp(Fg2, Fg, a);
+            Icon(TabIcon(t), chip.Left + 16 * S, chip.MidY, 12 * S, Lerp(Fg3, Accent, a));
+            Text(TabLabel(t), chip.Left + 28 * S, Base(chip.MidY, 12), _textSemi, 12 * S, col);
+            AddRegion(chip, () => _act.ToggleTab(t));
+            x += widths[i] + gap;
+        }
+        return y + cardH;
+    }
+
     private bool IsAlertOn(AlertKind kind) => kind switch
     {
         AlertKind.Volume => _state.Settings.AlertVolume,
@@ -1120,186 +1516,313 @@ public sealed class Renderer
         _ => true,
     };
 
-    /// <summary>Draws a left-aligned row of selectable color swatches.</summary>
-    private float DrawColorRow(SKCanvas c, SKRect rect, float y, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
+    // =====================================================================
+    // Toast
+    // =====================================================================
+
+    private void DrawToast(SKRect rect)
     {
-        float r = 11 * scale;
-        float gap = 14 * scale;
-        float x = rect.Left + 18 * scale + r;
-        var palette = AppSettings.AccentPalette;
-        foreach (var argb in palette)
-        {
-            var col = ((SKColor)(uint)argb).WithAlpha(a);
-            using (var p = new SKPaint { IsAntialias = true, Color = col })
-                c.DrawCircle(x, y + r, r, p);
-            if (argb == _state.Settings.AccentArgb)
-                using (var ring = new SKPaint
-                {
-                    IsAntialias = true,
-                    IsStroke = true,
-                    StrokeWidth = 2 * scale,
-                    Color = new SKColor(255, 255, 255, a),
-                })
-                    c.DrawCircle(x, y + r, r + 3 * scale, ring);
-            int picked = argb;
-            var hit = new SKRect(x - r - 3 * scale, y - 3 * scale, x + r + 3 * scale, y + 2 * r + 3 * scale);
-            AddRegion(regions, hit, winX, winY, interactive, () => _actions.SetAccent(picked));
-            x += r * 2 + gap;
-        }
+        if (_state.ToastExpiryTicks == 0) return;
+        long remaining = _state.ToastExpiryTicks - DateTime.UtcNow.Ticks;
+        if (remaining <= 0) return;
+        _animating = true;
 
-        // Custom color swatch — opens the native Windows color picker. When the
-        // current accent isn't one of the presets, this swatch shows it (with the
-        // selection ring) so a custom color stays visible.
-        bool customActive = Array.IndexOf(palette, _state.Settings.AccentArgb) < 0;
-        var customFill = customActive
-            ? ((SKColor)(uint)_state.Settings.AccentArgb).WithAlpha(a)
-            : new SKColor(255, 255, 255, (byte)(a * 0.12f));
-        using (var p = new SKPaint { IsAntialias = true, Color = customFill })
-            c.DrawCircle(x, y + r, r, p);
-        Text(c, "\uE710", x, y + r + 4 * scale, _icons, 12 * scale,
-            new SKColor(255, 255, 255, customActive ? a : (byte)(a * 0.85f)), SKTextAlign.Center);
-        if (customActive)
-            using (var ring = new SKPaint
-            {
-                IsAntialias = true,
-                IsStroke = true,
-                StrokeWidth = 2 * scale,
-                Color = new SKColor(255, 255, 255, a),
-            })
-                c.DrawCircle(x, y + r, r + 3 * scale, ring);
-        var customHit = new SKRect(x - r - 3 * scale, y - 3 * scale, x + r + 3 * scale, y + 2 * r + 3 * scale);
-        AddRegion(regions, customHit, winX, winY, interactive, () => _actions.PickCustomAccent());
+        float totalMs = _state.ToastDurationMs, fadeIn = 160f, fadeOut = 280f;
+        float remMs = remaining / (float)TimeSpan.TicksPerMillisecond;
+        float elapsed = totalMs - remMs;
+        float f = elapsed < fadeIn ? elapsed / fadeIn : remMs < fadeOut ? remMs / fadeOut : 1f;
+        f = EaseOut(Clamp01(f));
+        if (f <= 0.01f) return;
 
-        return y + r * 2;
+        string icon = _state.ToastIcon, label = _state.ToastText;
+        float size = 12.5f * S, h = 30 * S, padX = 14 * S;
+        float iw = Measure(icon, _icons, 12 * S);
+        float w = iw + 7 * S + Measure(label, _textSemi, size) + padX * 2;
+        float top = rect.Top + 10 * S - (1 - f) * 6 * S;
+        var chip = new SKRect(rect.MidX - w / 2, top, rect.MidX + w / 2, top + h);
+
+        BeginLayer(f, 0);
+        using (var sh = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 120), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 8 * S) })
+            _c.DrawRoundRect(new SKRect(chip.Left, chip.Top + 3 * S, chip.Right, chip.Bottom + 3 * S), h / 2, h / 2, sh);
+        RoundRect(chip, h / 2, new SKColor(38, 38, 42));
+        Icon(icon, chip.Left + padX + iw / 2, chip.MidY, 12 * S, Accent);
+        Text(label, chip.Left + padX + iw + 7 * S, Base(chip.MidY, 12.5f), _textSemi, size, Fg);
+        _c.Restore();
     }
 
-    /// <summary>Draws a left-aligned row of selectable chips. Returns the row's bottom Y.</summary>
-    private float DrawChipRow(SKCanvas c, SKRect rect, float y, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive,
-        string[] labels, Func<int, bool> isActive, Action<int> onClick)
+    // =====================================================================
+    // Controls
+    // =====================================================================
+
+    private void Segmented(SKRect r, string[] options, int selected, Action<int> pick, string key, SKColor color)
     {
-        float chipH = 26 * scale;
-        float x = rect.Left + 18 * scale;
-        var accent = Accent;
-        for (int i = 0; i < labels.Length; i++)
+        RoundRect(r, r.Height / 2, White(0.08f));
+        float w = r.Width / options.Length;
+        float pos = Anim(key, selected, 18);
+        var ind = new SKRect(r.Left + pos * w + 2.5f * S, r.Top + 2.5f * S, r.Left + (pos + 1) * w - 2.5f * S, r.Bottom - 2.5f * S);
+        RoundRect(ind, ind.Height / 2, color);
+        var on = OnColor(color);
+        for (int i = 0; i < options.Length; i++)
         {
-            float w = Measure(labels[i], _text, 12 * scale) + 22 * scale;
-            var chip = new SKRect(x, y, x + w, y + chipH);
-            bool active = isActive(i);
-            using (var bg = new SKPaint
-            {
-                IsAntialias = true,
-                Color = active ? accent.WithAlpha(a) : new SKColor(255, 255, 255, (byte)(a * 0.08f)),
-            })
-                c.DrawRoundRect(chip, chipH / 2, chipH / 2, bg);
-            Text(c, labels[i], chip.MidX, chip.MidY + 4.5f * scale, _text, 12 * scale,
-                active ? new SKColor(245, 245, 247, a) : new SKColor(255, 255, 255, (byte)(a * 0.85f)),
-                SKTextAlign.Center);
+            var seg = new SKRect(r.Left + i * w, r.Top, r.Left + (i + 1) * w, r.Bottom);
+            float near = Clamp01(1 - Math.Abs(pos - i));
+            Text(Truncate(options[i], _textSemi, 11.5f * S, w - 8 * S), seg.MidX, Base(seg.MidY, 11.5f),
+                _textSemi, 11.5f * S, Lerp(Fg2, on, near), SKTextAlign.Center);
             int idx = i;
-            AddRegion(regions, chip, winX, winY, interactive, () => onClick(idx));
-            x += w + 8 * scale;
+            AddRegion(seg, () => pick(idx), hover: i != selected);
         }
-        return y + chipH;
     }
 
-    private void DrawNav(SKCanvas c, SKRect rect, float navH, byte a, float scale,
-        List<HitRegion> regions, float winX, float winY, bool interactive)
+    private void Switch(float right, float cy, bool on, string key)
     {
-        float y0 = rect.Bottom - navH;
-        using (var line = new SKPaint { Color = new SKColor(255, 255, 255, (byte)(a * 0.08f)), StrokeWidth = 1 })
-            c.DrawLine(rect.Left + 12 * scale, y0, rect.Right - 12 * scale, y0, line);
+        float w = 42 * S, h = 25 * S;
+        var r = new SKRect(right - w, cy - h / 2, right, cy + h / 2);
+        float t = Anim(key, on ? 1 : 0, 16);
+        RoundRect(r, h / 2, Lerp(White(0.16f), Accent, t));
+        float kr = h / 2 - 2.5f * S;
+        float kx = r.Left + h / 2 + t * (w - h);
+        using (var sh = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 70), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 1.5f * S) })
+            _c.DrawCircle(kx, cy + 1 * S, kr, sh);
+        Circle(kx, cy, kr, SKColors.White);
+    }
 
-        (ViewKind view, string icon, string label)[] BuildTabs()
+    private float Chip(float x, float y, float h, string label, bool active, Action onClick)
+    {
+        float w = Measure(label, _textSemi, 12 * S) + 24 * S;
+        var r = new SKRect(x, y, x + w, y + h);
+        RoundRect(r, h / 2, active ? Accent : White(0.1f));
+        Text(label, r.MidX, Base(r.MidY, 12), _textSemi, 12 * S, active ? OnColor(Accent) : Fg, SKTextAlign.Center);
+        AddRegion(r, onClick);
+        return w;
+    }
+
+    private void SquareBtn(SKRect r, string glyph, Action onClick)
+    {
+        RoundRect(r, 9 * S, White(0.1f));
+        Icon(glyph, r.MidX, r.MidY, 11 * S, Fg);
+        AddRegion(r, onClick, radius: 9 * S);
+    }
+
+    private void IconButton(string glyph, float cx, float cy, float size, float hitR, Action onClick)
+    {
+        Icon(glyph, cx, cy, size, Fg);
+        AddRegion(new SKRect(cx - hitR, cy - hitR, cx + hitR, cy + hitR), onClick, radius: hitR);
+    }
+
+    private void Badge(string text, float x, float cy, SKColor color)
+    {
+        float w = Math.Max(20 * S, Measure(text, _textSemi, 11 * S) + 12 * S);
+        var r = new SKRect(x, cy - 10 * S, x + w, cy + 10 * S);
+        RoundRect(r, r.Height / 2, color.WithAlpha(50));
+        Text(text, r.MidX, Base(r.MidY, 11), _textSemi, 11 * S, color, SKTextAlign.Center);
+    }
+
+    private void MiniRing(float cx, float cy, float r, float progress, SKColor color)
+    {
+        float stroke = Math.Max(2f * S, r * 0.32f);
+        var oval = new SKRect(cx - r, cy - r, cx + r, cy + r);
+        using (var t = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = color.WithAlpha(55) })
+            _c.DrawOval(oval, t);
+        if (progress > 0.001f)
         {
-            (ViewKind, string) Meta(ViewKind v) => v switch
-            {
-                ViewKind.Music => (v, "\uE8D6"),
-                ViewKind.Timer => (v, "\uE916"),
-                ViewKind.Camera => (v, "\uE722"),
-                ViewKind.Tasks => (v, "\uE8FD"),
-                ViewKind.Settings => (v, "\uE713"),
-                _ => (v, "\uE700"),
-            };
-            string Label(ViewKind v) => Loc.T("tab." + v.ToString().ToLowerInvariant());
-
-            var list = new List<(ViewKind, string, string)>();
-            foreach (var v in AppSettings.ToggleableTabs)
-                if (_state.Settings.EnabledTabs.Contains(v))
-                {
-                    var (vk, ic) = Meta(v);
-                    list.Add((vk, ic, Label(vk)));
-                }
-            // Settings is always available so the user can't lock themselves out.
-            var (sv, si) = Meta(ViewKind.Settings);
-            list.Add((sv, si, Label(sv)));
-            return list.ToArray();
+            using var a = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = color, StrokeCap = SKStrokeCap.Round };
+            _c.DrawArc(oval, -90, 360 * progress, false, a);
         }
+    }
 
-        var tabs = BuildTabs();
+    // =====================================================================
+    // Scrolling
+    // =====================================================================
 
-        float tabW = (rect.Width - 16 * scale) / tabs.Length;
-        float startX = rect.Left + 8 * scale;
-        for (int i = 0; i < tabs.Length; i++)
+    /// <summary>Clips to <paramref name="area"/> and returns the eased scroll offset to draw with.</summary>
+    private float BeginScroll(ViewKind v, SKRect area, float contentH)
+    {
+        float max = Math.Max(0, contentH - area.Height);
+        _maxScroll[(int)v] = max;
+        float target = Math.Clamp(_state.Scroll[(int)v], 0, max);
+        _state.Scroll[(int)v] = target;
+        float shown = Anim("scroll." + v, target, 20);
+
+        _c.Save();
+        _c.ClipRect(area);
+        _regionClip = area;
+        return shown;
+    }
+
+    private void EndScroll(ViewKind v, SKRect area)
+    {
+        _regionClip = null;
+        _c.Restore();
+
+        float max = _maxScroll[(int)v];
+        if (max <= 0.5f) return;
+        float scroll = _anim.TryGetValue("scroll." + v, out var s) ? s : 0;
+        float trackTop = area.Top + 6 * S, trackBottom = area.Bottom - 6 * S;
+        float trackH = trackBottom - trackTop;
+        float thumbH = Math.Max(24 * S, trackH * area.Height / (area.Height + max));
+        float ty = trackTop + (trackH - thumbH) * Clamp01(scroll / max);
+        float x = area.Right - 5 * S;
+        RoundRect(new SKRect(x - 1.5f * S, ty, x + 1.5f * S, ty + thumbH), 1.5f * S, White(0.2f));
+    }
+
+    // =====================================================================
+    // Hit regions & hover
+    // =====================================================================
+
+    private bool InRegionClip(SKRect local) =>
+        _regionClip is not { } clip || (local.MidY >= clip.Top && local.MidY <= clip.Bottom);
+
+    /// <summary>Whether the pointer is over <paramref name="local"/> (in the current canvas space).</summary>
+    private bool Hot(SKRect local)
+    {
+        if (!_interactive || !_state.PointerInside || !InRegionClip(local)) return false;
+        var m = _c.TotalMatrix.MapRect(local);
+        return m.Contains(_state.PointerX, _state.PointerY);
+    }
+
+    /// <summary>
+    /// Registers a click target and paints its hover/press feedback: a soft
+    /// highlight that eases in on hover and deepens while pressed.
+    /// </summary>
+    private void AddRegion(SKRect local, Action onClick, float radius = -1, bool hover = true, bool dark = false)
+    {
+        if (!_interactive || !InRegionClip(local)) return;
+        _regions.Add(new HitRegion { Rect = _c.TotalMatrix.MapRect(local), OnClick = onClick });
+        if (!hover) return;
+
+        bool hot = Hot(local);
+        float target = hot ? (_state.PointerDown ? 2f : 1f) : 0f;
+        string key = $"hv:{(int)(local.Left / 2)}:{(int)(local.Top / 2)}:{(int)(local.Width / 2)}";
+        float v = AnimFrom(key, target, 0f, 20);
+        if (v < 0.01f) return;
+
+        float rad = radius >= 0 ? radius : Math.Min(local.Width, local.Height) / 2f;
+        var col = dark ? new SKColor(0, 0, 0, (byte)(28 * v)) : White(0.07f * v);
+        RoundRect(local, rad, col);
+    }
+
+    private void AddDragRegion(SKRect local, Action<float> onDrag, Action<float> onCommit)
+    {
+        if (!_interactive || !InRegionClip(local)) return;
+        _regions.Add(new HitRegion { Rect = _c.TotalMatrix.MapRect(local), OnDrag = onDrag, OnDragCommit = onCommit });
+    }
+
+    /// <summary>Converts a 0..1 fraction across the padded hit rect into a fraction across the track.</summary>
+    private static float BarFraction(SKRect hit, float barLeft, float barRight, float hitFraction)
+    {
+        float x = hit.Left + hit.Width * hitFraction;
+        float span = barRight - barLeft;
+        return span <= 0 ? 0 : Clamp01((x - barLeft) / span);
+    }
+
+    // =====================================================================
+    // Animation helpers
+    // =====================================================================
+
+    private float Anim(string key, float target, float speed = 16f) => AnimFrom(key, target, target, speed);
+
+    /// <summary>Exponentially eases a named value toward <paramref name="target"/>.</summary>
+    private float AnimFrom(string key, float target, float initial, float speed)
+    {
+        _touched.Add(key);
+        if (!_anim.TryGetValue(key, out float v)) v = initial;
+        float k = 1f - MathF.Exp(-speed * _dt);
+        v += (target - v) * k;
+        if (MathF.Abs(target - v) < 0.002f * Math.Max(1f, MathF.Abs(target))) v = target;
+        else _animating = true;
+        _anim[key] = v;
+        return v;
+    }
+
+    /// <summary>Drops values that weren't used this frame (their element is gone).</summary>
+    private void PruneAnimations()
+    {
+        if (_anim.Count != _touched.Count)
         {
-            bool active = _state.View == tabs[i].view;
-            var tabRect = new SKRect(startX + i * tabW + 3 * scale, y0 + 4 * scale,
-                startX + (i + 1) * tabW - 3 * scale, rect.Bottom - 4 * scale);
-            if (active)
-                using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, (byte)(a * 0.12f)) })
-                    c.DrawRoundRect(tabRect, 9 * scale, 9 * scale, bg);
-
-            byte ta = active ? a : (byte)(a * 0.6f);
-            // Icon-only nav: cleaner look, and leaves room for more tabs.
-            Text(c, tabs[i].icon, tabRect.MidX, tabRect.MidY + 5 * scale, _icons, 16 * scale,
-                new SKColor(245, 245, 247, ta), SKTextAlign.Center);
-
-            var view = tabs[i].view;
-            AddRegion(regions, tabRect, winX, winY, interactive, () => _actions.SelectView(view));
+            foreach (var k in _anim.Keys.ToList())
+                if (!_touched.Contains(k)) _anim.Remove(k);
         }
+        _touched.Clear();
     }
 
-    // ---- shared drawing utils ----
-    private void IconButton(SKCanvas c, string glyph, float cx, float baselineY, float size, SKColor color,
-        float scale, List<HitRegion> regions, float winX, float winY, bool interactive, Action onClick)
-    {
-        Text(c, glyph, cx, baselineY, _icons, size, color, SKTextAlign.Center);
-        float hit = 22 * scale;
-        var r = new SKRect(cx - hit, baselineY - hit - 4 * scale, cx + hit, baselineY + hit - 4 * scale);
-        AddRegion(regions, r, winX, winY, interactive, onClick);
-    }
+    private readonly Stack<SKPaint?> _layerPaints = new();
 
-    private void AddRegion(List<HitRegion> regions, SKRect localRect, float winX, float winY,
-        bool interactive, Action onClick)
+    /// <summary>Saves the canvas, optionally into a faded/blurred layer. Pair with _c.Restore().</summary>
+    private void BeginLayer(float alpha, float blur)
     {
-        if (!interactive) return;
-        // Drop regions scrolled out of the active clip band (settings list).
-        if (_regionClip is { } clip && (localRect.MidY < clip.Top || localRect.MidY > clip.Bottom))
+        if (alpha >= 0.999f && blur < 0.3f)
+        {
+            _c.Save();
             return;
-        regions.Add(new HitRegion
-        {
-            Rect = new SKRect(localRect.Left, localRect.Top, localRect.Right, localRect.Bottom),
-            OnClick = onClick,
-        });
+        }
+        var p = new SKPaint { Color = SKColors.White.WithAlpha((byte)(Clamp01(alpha) * 255)) };
+        if (blur >= 0.3f) p.ImageFilter = SKImageFilter.CreateBlur(blur, blur);
+        _c.SaveLayer(p);
+        p.Dispose(); // Skia copies the paint state at SaveLayer time
     }
 
-    private static void DrawRoundImage(SKCanvas c, SKImage img, SKRect dst, float radius, byte alpha)
+    // =====================================================================
+    // Drawing primitives
+    // =====================================================================
+
+    private void Text(string s, float x, float y, SKTypeface tf, float size, SKColor color,
+        SKTextAlign align = SKTextAlign.Left)
     {
-        c.Save();
-        using (var clip = new SKPath())
+        using var p = new SKPaint
         {
-            clip.AddRoundRect(dst, radius, radius);
-            c.ClipPath(clip, antialias: true);
-        }
-        var src = FitCover(img.Width, img.Height, dst);
-        using var paint = new SKPaint
-        {
-            IsAntialias = true,
-            FilterQuality = SKFilterQuality.Medium,
-            Color = new SKColor(255, 255, 255, alpha),
+            IsAntialias = true, Color = color, Typeface = tf, TextSize = size,
+            TextAlign = align, SubpixelText = true, LcdRenderText = false,
         };
-        c.DrawImage(img, src, paint);
-        c.Restore();
+        _c.DrawText(s, x, y, p);
+    }
+
+    /// <summary>Draws an icon-font glyph centered on (cx, cy).</summary>
+    private void Icon(string glyph, float cx, float cy, float size, SKColor color)
+    {
+        using var p = new SKPaint { IsAntialias = true, Color = color, Typeface = _icons, TextSize = size, TextAlign = SKTextAlign.Center };
+        var bounds = new SKRect();
+        p.MeasureText(glyph, ref bounds);
+        float y = bounds.Height > 0 ? cy - bounds.MidY : cy + size * 0.36f;
+        _c.DrawText(glyph, cx, y, p);
+    }
+
+    /// <summary>Baseline that vertically centers text of the given (logical) size on cy.</summary>
+    private float Base(float cy, float logicalSize, bool icon = false) =>
+        cy + logicalSize * S * (icon ? 0.36f : 0.35f);
+
+    private float Measure(string s, SKTypeface tf, float size)
+    {
+        using var p = new SKPaint { Typeface = tf, TextSize = size };
+        return p.MeasureText(s);
+    }
+
+    private void RoundRect(SKRect r, float radius, SKColor color)
+    {
+        using var p = new SKPaint { IsAntialias = true, Color = color };
+        _c.DrawRoundRect(r, radius, radius, p);
+    }
+
+    private void Circle(float x, float y, float r, SKColor color)
+    {
+        if (r <= 0) return;
+        using var p = new SKPaint { IsAntialias = true, Color = color };
+        _c.DrawCircle(x, y, r, p);
+    }
+
+    private void Hline(float x0, float x1, float y)
+    {
+        using var p = new SKPaint { IsAntialias = true, Color = Hairline, StrokeWidth = Math.Max(1f, 0.8f * S) };
+        _c.DrawLine(x0, y, x1, y, p);
+    }
+
+    private void DrawRoundImage(SKImage img, SKRect dst, float radius)
+    {
+        _c.Save();
+        _c.ClipRoundRect(new SKRoundRect(dst, radius, radius), SKClipOperation.Intersect, true);
+        var src = FitCover(img.Width, img.Height, dst);
+        using var paint = new SKPaint { IsAntialias = true, FilterQuality = SKFilterQuality.High };
+        _c.DrawImage(img, src, paint);
+        _c.Restore();
     }
 
     private static SKRect FitCover(float imgW, float imgH, SKRect dst)
@@ -1312,11 +1835,136 @@ public sealed class Renderer
 
     private string Truncate(string s, SKTypeface tf, float size, float maxWidth)
     {
+        if (maxWidth <= 0) return "";
         if (Measure(s, tf, size) <= maxWidth) return s;
         const string ell = "…";
-        var sb = s;
-        while (sb.Length > 1 && Measure(sb + ell, tf, size) > maxWidth)
-            sb = sb[..^1];
-        return sb + ell;
+        // Binary search the longest prefix that fits.
+        int lo = 0, hi = s.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            if (Measure(s[..mid] + ell, tf, size) <= maxWidth) lo = mid; else hi = mid - 1;
+        }
+        return lo == 0 ? ell : s[..lo].TrimEnd() + ell;
+    }
+
+    private List<string> Wrap(string text, SKTypeface tf, float size, float maxW)
+    {
+        var lines = new List<string>();
+        var line = "";
+        foreach (var word in text.Split(' '))
+        {
+            string t = line.Length == 0 ? word : line + " " + word;
+            if (Measure(t, tf, size) <= maxW || line.Length == 0) line = t;
+            else { lines.Add(line); line = word; }
+        }
+        if (line.Length > 0) lines.Add(line);
+        return lines;
+    }
+
+    // =====================================================================
+    // Color & math utils
+    // =====================================================================
+
+    private static float Clamp01(float v) => v < 0 ? 0 : (v > 1 ? 1 : v);
+    private static float EaseOut(float t) => 1 - (1 - t) * (1 - t) * (1 - t);
+
+    private static SKColor Lerp(SKColor a, SKColor b, float t)
+    {
+        t = Clamp01(t);
+        return new SKColor(
+            (byte)(a.Red + (b.Red - a.Red) * t),
+            (byte)(a.Green + (b.Green - a.Green) * t),
+            (byte)(a.Blue + (b.Blue - a.Blue) * t),
+            (byte)(a.Alpha + (b.Alpha - a.Alpha) * t));
+    }
+
+    /// <summary>Readable foreground for text drawn on top of <paramref name="bg"/>.</summary>
+    private static SKColor OnColor(SKColor bg)
+    {
+        double lum = (0.2126 * bg.Red + 0.7152 * bg.Green + 0.0722 * bg.Blue) / 255.0;
+        return lum > 0.62 ? new SKColor(12, 12, 14) : SKColors.White;
+    }
+
+    // =====================================================================
+    // Formatting
+    // =====================================================================
+
+    private static CultureInfo Culture => Loc.Lang == AppLanguage.English
+        ? CultureInfo.GetCultureInfo("en-US") : CultureInfo.GetCultureInfo("pt-BR");
+
+    private static string WeatherGlyph(int code) => code switch
+    {
+        0 => "\uE706",
+        1 or 2 or 3 => "\uE753",
+        45 or 48 => "\uE753",
+        >= 51 and <= 67 => "\uEB42",
+        >= 71 and <= 77 => "\uE753",
+        >= 80 and <= 82 => "\uEB42",
+        85 or 86 => "\uE753",
+        >= 95 => "\uE945",
+        _ => "\uE753",
+    };
+
+    private static double ComputeElapsed(MediaSnapshot media)
+    {
+        double elapsed = media.PositionSec;
+        if (media.IsPlaying && media.PosTicks > 0)
+            elapsed += (DateTime.UtcNow.Ticks - media.PosTicks) / 1e7;
+        if (media.DurationSec > 0) elapsed = Math.Min(elapsed, media.DurationSec);
+        return elapsed < 0 ? 0 : elapsed;
+    }
+
+    private static string FormatDate(DateTime d)
+    {
+        var today = DateTime.Today;
+        if (d.Date == today) return Loc.T("date.today");
+        if (d.Date == today.AddDays(1)) return Loc.T("date.tomorrow");
+        if (d.Date == today.AddDays(-1)) return Loc.T("date.yesterday");
+        return d.ToString("ddd, d MMM", Culture);
+    }
+
+    private static string FormatLongDate(DateTime d) => d.ToString("ddd, d MMM", Culture);
+
+    private static string FormatDue(TaskItem item)
+    {
+        if (item.DueAt is not { } d) return "";
+        string date = FormatDate(d);
+        return item.HasTime ? $"{date} {d:HH:mm}" : date;
+    }
+
+    /// <summary>"12 min", "2 h 5 min", "3 d".</summary>
+    private static string FormatSpan(TimeSpan t)
+    {
+        if (t < TimeSpan.Zero) t = TimeSpan.Zero;
+        if (t.TotalMinutes < 60) return $"{Math.Max(1, (int)Math.Ceiling(t.TotalMinutes))} min";
+        if (t.TotalHours < 24)
+        {
+            int h = (int)t.TotalHours, m = t.Minutes;
+            return m == 0 ? $"{h} h" : $"{h} h {m} min";
+        }
+        return $"{(int)t.TotalDays} d";
+    }
+
+    private static string Ago(DateTime when)
+    {
+        var t = DateTime.Now - when;
+        if (t.TotalMinutes < 1) return Loc.T("ago.now");
+        if (t.TotalHours < 1) return string.Format(Loc.T("ago.min"), (int)t.TotalMinutes);
+        if (t.TotalDays < 1) return string.Format(Loc.T("ago.hour"), (int)t.TotalHours);
+        return string.Format(Loc.T("ago.day"), (int)t.TotalDays);
+    }
+
+    private static string OneLine(string s)
+    {
+        var sb = new System.Text.StringBuilder(Math.Min(s.Length, 200));
+        bool space = false;
+        foreach (char ch in s)
+        {
+            if (sb.Length >= 200) break;
+            if (char.IsWhiteSpace(ch)) { if (!space && sb.Length > 0) sb.Append(' '); space = true; }
+            else { sb.Append(ch); space = false; }
+        }
+        return sb.ToString().TrimEnd();
     }
 }

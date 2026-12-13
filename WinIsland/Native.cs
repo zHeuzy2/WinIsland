@@ -127,6 +127,7 @@ internal static class Native
     public const uint WM_HOOK_REMOVE = 0x8000 + 5;  // WM_APP + 5
 
     public const uint WM_NULL = 0x0000;
+    public const uint WM_SETCURSOR = 0x0020;
     public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_LBUTTONDBLCLK = 0x0203;
     public const uint WM_CONTEXTMENU = 0x007B;
@@ -372,6 +373,58 @@ internal static class Native
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool IsClipboardFormatAvailable(uint format);
+
+    // ---- clipboard history (listener + writer) ----
+    public const uint WM_CLIPBOARDUPDATE = 0x031D;
+    public const uint GMEM_MOVEABLE = 0x0002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern uint RegisterClipboardFormat(string lpszFormat);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GlobalFree(IntPtr hMem);
+
+    [DllImport("kernel32.dll")]
+    public static extern UIntPtr GlobalSize(IntPtr hMem);
+
+    // ---- system monitor ----
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME { public uint Low; public uint High; public ulong Value => ((ulong)High << 32) | Low; }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MEMORYSTATUSEX
+    {
+        public uint dwLength;
+        public uint dwMemoryLoad;
+        public ulong ullTotalPhys;
+        public ulong ullAvailPhys;
+        public ulong ullTotalPageFile;
+        public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
 
     // ---- comdlg32 (native color picker) ----
     [StructLayout(LayoutKind.Sequential)]

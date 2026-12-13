@@ -44,9 +44,57 @@ public sealed class SystemHudService
 
         while (true)
         {
-            try { PollVolume(); }
+            try { ApplyPending(); PollVolume(); }
             catch { /* keep polling; device may have changed */ }
-            await Task.Delay(150);
+            await _volumeSignal.WaitAsync(150);
+        }
+    }
+
+    // Volume changes requested from the UI are applied on the polling thread so
+    // the COM endpoint is only ever used from one (MTA) thread, in order.
+    private readonly SemaphoreSlim _volumeSignal = new(0, 1);
+    private float _pendingVolume = float.NaN;
+    private int _pendingMuteToggle;
+    private long _suppressHudUntil;
+    private static Guid _eventContext = Guid.NewGuid();
+
+    /// <summary>Sets the master volume (0..1). Thread-safe; latest call wins.</summary>
+    public void SetVolume(float level)
+    {
+        Volatile.Write(ref _pendingVolume, Math.Clamp(level, 0f, 1f));
+        Wake();
+    }
+
+    /// <summary>Toggles master mute. Thread-safe.</summary>
+    public void ToggleMute()
+    {
+        Interlocked.Exchange(ref _pendingMuteToggle, 1);
+        Wake();
+    }
+
+    private void Wake()
+    {
+        try { _volumeSignal.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    private void ApplyPending()
+    {
+        if (_endpoint == null) return;
+        float v = Interlocked.Exchange(ref _pendingVolume, float.NaN);
+        bool toggle = Interlocked.Exchange(ref _pendingMuteToggle, 0) == 1;
+        if (float.IsNaN(v) && !toggle) return;
+
+        // Changes made from inside the island shouldn't also pop the HUD.
+        Interlocked.Exchange(ref _suppressHudUntil, DateTime.UtcNow.AddMilliseconds(900).Ticks);
+        if (!float.IsNaN(v))
+        {
+            _endpoint.SetMasterVolumeLevelScalar(v, ref _eventContext);
+            if (v > 0.001f) _endpoint.SetMute(false, ref _eventContext);
+        }
+        if (toggle)
+        {
+            _endpoint.GetMute(out bool m);
+            _endpoint.SetMute(!m, ref _eventContext);
         }
     }
 
@@ -55,6 +103,8 @@ public sealed class SystemHudService
         if (_endpoint == null) return;
         if (_endpoint.GetMasterVolumeLevelScalar(out float vol) != 0) return;
         _endpoint.GetMute(out bool mute);
+        _state.Volume = vol;
+        _state.Muted = mute;
 
         // Prime on the first read so we don't flash a HUD at startup.
         if (!_primedVolume)
@@ -70,6 +120,7 @@ public sealed class SystemHudService
         _lastMute = mute;
         if (!changed) return;
         if (!_state.Settings.AlertVolume) return;
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _suppressHudUntil)) { _notify(); return; }
 
         string icon = mute || vol <= 0.001f ? "\uE74F"      // muted
             : vol < 0.33f ? "\uE993"                          // low
