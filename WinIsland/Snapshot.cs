@@ -108,6 +108,18 @@ internal static class Snapshot
             Shot("expanded-" + v.ToString().ToLowerInvariant(), true);
         }
 
+        state.View = ViewKind.Tasks;
+        state.Composer.BeginNew();
+        state.Composer.Insert("Comprar presente da Ana");
+        state.Composer.EnableDate(DateTime.Today.AddDays(1));
+        state.Composer.ToggleTime();
+        Shot("expanded-composer", true);
+        state.Composer.Close();
+        state.View = ViewKind.Timer;
+        state.TimerRunning = true;
+        Shot("expanded-timer-running", true);
+        state.TimerRunning = false;
+
         state.View = ViewKind.Music;
         var playing = state.Media;
 
@@ -167,7 +179,7 @@ internal static class Snapshot
 
         state.SetAlert(new AlertInfo { Icon = "\uE995", Title = Loc.T("hud.volume"), Progress = 0.62f, Accent = new SKColor(10, 132, 255) }, 60000);
         Shot("compact-hud", false);
-        state.SetAlert(new AlertInfo { Icon = "\uE7ED", Title = Loc.T("test.title"), Subtitle = Loc.T("test.subtitle"), Accent = new SKColor(10, 132, 255) }, 60000);
+        state.SetAlert(new AlertInfo { Icon = "\uEA8F", Title = Loc.T("test.title"), Subtitle = Loc.T("test.subtitle"), Accent = new SKColor(10, 132, 255) }, 60000);
         Shot("compact-alert", false);
         state.Media = media;
 

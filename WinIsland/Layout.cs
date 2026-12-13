@@ -25,17 +25,17 @@ public static class Layout
 
     public static (float w, float h) Expanded(AppState s)
     {
-        if (s.View == ViewKind.Tasks && s.Composer.Active) return (ExpandedW, 318);
+        if (s.View == ViewKind.Tasks && s.Composer.Active) return (ExpandedW, 262);
         return s.View switch
         {
             ViewKind.Music => (ExpandedW, 236),
-            ViewKind.Timer => (ExpandedW, 204),
+            ViewKind.Timer => (ExpandedW, 248),
             ViewKind.Camera => (ExpandedW, 276),
-            ViewKind.Tasks => (ExpandedW, 300),
+            ViewKind.Tasks => (ExpandedW, 348),
             ViewKind.Agenda => (ExpandedW, 312),
-            ViewKind.Monitor => (ExpandedW, 230),
+            ViewKind.Monitor => (ExpandedW, 232),
             ViewKind.Clipboard => (ExpandedW, 312),
-            ViewKind.Settings => (ExpandedW, 400),
+            ViewKind.Settings => (ExpandedW, 420),
             _ => (ExpandedW, 220),
         };
     }

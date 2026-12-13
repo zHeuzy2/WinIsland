@@ -890,7 +890,7 @@ internal sealed class IslandApp : IIslandActions
         // cursor leaves the (currently expanded) Settings view.
         _state.SetAlert(new AlertInfo
         {
-            Icon = "\uE7ED", // bell
+            Icon = "\uEA8F", // bell
             Title = Loc.T("test.title"),
             Subtitle = Loc.T("test.subtitle"),
             Accent = (SKColor)(uint)_state.Settings.AccentArgb,

@@ -73,7 +73,7 @@ public sealed class NotificationService
 
             _state.SetAlert(new AlertInfo
             {
-                Icon = "\uE7ED", // ringer / bell
+                Icon = "\uEA8F", // ringer / bell
                 Title = string.IsNullOrEmpty(title) ? (string.IsNullOrEmpty(app) ? "Notificação" : app) : title,
                 Subtitle = string.IsNullOrEmpty(body) ? app : body,
                 Accent = new SKColor(255, 159, 10),

@@ -79,6 +79,7 @@ public sealed class Renderer
 
     private readonly SKTypeface _display;     // headings & numbers
     private readonly SKTypeface _displayBold;
+    private readonly SKTypeface _displayLight; // thin timer digits
     private readonly SKTypeface _text;        // body copy
     private readonly SKTypeface _textSemi;
     private readonly SKTypeface _icons;
@@ -125,6 +126,7 @@ public sealed class Renderer
         _act = actions;
         _display = LoadFont("Segoe UI Variable Display", SKFontStyleWeight.SemiBold);
         _displayBold = LoadFont("Segoe UI Variable Display", SKFontStyleWeight.Bold);
+        _displayLight = LoadFont("Segoe UI Variable Display", SKFontStyleWeight.Light);
         _text = LoadFont("Segoe UI Variable Text", SKFontStyleWeight.Normal);
         _textSemi = LoadFont("Segoe UI Variable Text", SKFontStyleWeight.SemiBold);
         // Load the icon font from file: FromFamilyName silently falls back to a
@@ -1187,8 +1189,13 @@ public sealed class Renderer
     }
 
     // =====================================================================
-    // Timer
+    // Timer (iOS Clock style)
     // =====================================================================
+
+    private static readonly SKColor IosRed = new(255, 69, 58), IosOrange = new(255, 159, 10),
+        IosYellow = new(255, 214, 10), IosGreen = new(48, 209, 88), IosTeal = new(64, 200, 224),
+        IosBlue = new(10, 132, 255), IosIndigo = new(94, 92, 230), IosPurple = new(191, 90, 242),
+        IosPink = new(255, 55, 95), IosGray = new(142, 142, 147);
 
     private float TimerProgress() =>
         _state.TimerTotal > 0 ? Clamp01((float)_state.TimerRemaining / _state.TimerTotal) : 0f;
@@ -1196,11 +1203,20 @@ public sealed class Renderer
     private void DrawTimer(SKRect b)
     {
         var tc = (SKColor)(uint)_state.TimerAccentArgb;
-        float ringR = 54 * S, stroke = 7 * S;
-        float cx = b.Left + 22 * S + ringR, cy = b.MidY + 2 * S;
-        var oval = new SKRect(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+        var presets = PomodoroTimer.Presets;
+        int sel = Math.Max(0, Array.FindIndex(presets, pr => pr.Label == _state.TimerLabel));
 
-        using (var track = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = tc.WithAlpha(40) })
+        // ---- presets: iOS segmented control ----
+        float segW = 250 * S, segH = 30 * S;
+        var seg = new SKRect(b.MidX - segW / 2, b.Top + 14 * S, b.MidX + segW / 2, b.Top + 14 * S + segH);
+        Segmented(seg, presets.Select(pr => Loc.T("preset." + pr.Label)).ToArray(), sel,
+            i => _act.TimerSelectPreset(i), "timer.seg");
+
+        // ---- ring with thin digits ----
+        float ringR = 60 * S, stroke = 6 * S;
+        float cx = b.MidX, cy = seg.Bottom + 16 * S + ringR;
+        var oval = new SKRect(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+        using (var track = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = White(0.12f) })
             _c.DrawOval(oval, track);
         float p = Anim("timer.arc", TimerProgress(), 10);
         if (p > 0.001f)
@@ -1213,35 +1229,30 @@ public sealed class Renderer
         }
 
         string time = PomodoroTimer.Format(_state.TimerRemaining);
-        Text(time, cx, cy + 6 * S, _displayBold, 25 * S, Fg, SKTextAlign.Center);
-        Text(Loc.T("preset." + _state.TimerLabel), cx, cy + 24 * S, _textSemi, 11 * S, tc, SKTextAlign.Center);
+        Text(time, cx, cy + 10 * S, _displayLight, 34 * S, Fg, SKTextAlign.Center);
 
-        // ---- right column: presets + actions ----
-        float x0 = oval.Right + 26 * S, x1 = b.Right - 22 * S;
-        var presets = PomodoroTimer.Presets;
-        float segH = 30 * S;
-        var seg = new SKRect(x0, cy - 46 * S, x1, cy - 46 * S + segH);
-        int sel = Array.FindIndex(presets, pr => pr.Label == _state.TimerLabel);
-        Segmented(seg, presets.Select(pr => Loc.T("preset." + pr.Label)).ToArray(), Math.Max(0, sel),
-            i => _act.TimerSelectPreset(i), "timer.seg", presets[Math.Max(0, sel)].Accent);
+        // Under the digits: the finish time with a bell (like Clock), or the state.
+        bool running = _state.TimerRunning;
+        bool paused = !running && _state.TimerRemaining > 0 && _state.TimerRemaining < _state.TimerTotal;
+        if (running)
+        {
+            string end = DateTime.Now.AddSeconds(_state.TimerRemaining).ToString("HH:mm");
+            float ew = Measure(end, _textSemi, 12 * S);
+            float bx = cx - (ew + 15 * S) / 2;
+            Icon("\uEA8F", bx + 5 * S, cy + 28 * S, 10 * S, Fg2);
+            Text(end, bx + 15 * S, Base(cy + 28 * S, 12), _textSemi, 12 * S, Fg2);
+        }
+        else
+        {
+            string sub = paused ? Loc.T("timer.paused") : Loc.T("preset." + _state.TimerLabel);
+            Text(sub, cx, Base(cy + 28 * S, 12), _textSemi, 12 * S, paused ? Fg2 : tc, SKTextAlign.Center);
+        }
 
-        float btnH = 40 * S;
-        float by = cy + 4 * S;
-        var reset = new SKRect(x1 - btnH, by, x1, by + btnH);
-        var start = new SKRect(x0, by, reset.Left - 10 * S, by + btnH);
-        RoundRect(start, btnH / 2, tc);
-        string label = _state.TimerRunning ? Loc.T("timer.pause") : Loc.T("timer.start");
-        string glyph = _state.TimerRunning ? "\uE769" : "\uE768";
-        float lw = Measure(label, _textSemi, 13.5f * S) + 20 * S;
-        float lx = start.MidX - lw / 2;
-        var on = OnColor(tc);
-        Icon(glyph, lx + 6 * S, start.MidY, 12 * S, on);
-        Text(label, lx + 20 * S, Base(start.MidY, 13.5f), _textSemi, 13.5f * S, on);
-        AddRegion(start, () => _act.TimerToggle(), dark: true);
-
-        RoundRect(reset, btnH / 2, White(0.1f));
-        Icon("\uE72C", reset.MidX, reset.MidY, 14 * S, Fg);
-        AddRegion(reset, () => _act.TimerReset());
+        // ---- Clock-style round buttons flanking the ring ----
+        float br = 33 * S;
+        RoundButton(b.Left + 34 * S + br, cy, br, Loc.T("timer.cancel"), IosGray, tinted: false, () => _act.TimerReset());
+        string label = running ? Loc.T("timer.pause") : paused ? Loc.T("timer.resume") : Loc.T("timer.start");
+        RoundButton(b.Right - 34 * S - br, cy, br, label, running ? IosOrange : IosGreen, tinted: true, () => _act.TimerToggle());
     }
 
     // =====================================================================
@@ -1280,7 +1291,7 @@ public sealed class Renderer
     }
 
     // =====================================================================
-    // Tasks
+    // Tasks (Reminders style)
     // =====================================================================
 
     private void DrawTasks(SKRect b)
@@ -1291,192 +1302,153 @@ public sealed class Renderer
         var tasks = _state.Settings.Tasks;
         int pending = tasks.Count(t => !t.Done);
 
-        // Header
-        float headY = b.Top + 30 * S;
-        Text(Loc.T("tab.tasks"), b.Left + padX, headY, _display, 17 * S, Fg);
-        if (tasks.Count > 0)
-        {
-            float tw = Measure(Loc.T("tab.tasks"), _display, 17 * S);
-            Badge($"{pending}", b.Left + padX + tw + 8 * S, headY - 6 * S, Accent);
-        }
-        float addR = 14 * S;
-        float addX = b.Right - padX - addR, addCy = headY - 6 * S;
-        Circle(addX, addCy, addR, Accent);
-        Icon("\uE710", addX, addCy, 12 * S, OnColor(Accent));
-        AddRegion(new SKRect(addX - addR, addCy - addR, addX + addR, addCy + addR), () => _act.AddTask(), radius: addR, dark: true);
+        // Large colored list title with the open count, like a Reminders list.
+        float headY = b.Top + 36 * S;
+        Text(Loc.T("tab.tasks"), b.Left + padX, headY, _displayBold, 22 * S, Accent);
+        Text($"{pending}", b.Right - padX, headY, _displayBold, 22 * S, Fg2, SKTextAlign.Right);
 
-        var list = new SKRect(b.Left, headY + 14 * S, b.Right, b.Bottom);
+        // "+ New task" pinned at the bottom-left.
+        float footH = 38 * S;
+        string addLbl = Loc.T("tasks.new");
+        float aw = Measure(addLbl, _textSemi, 13.5f * S) + 40 * S;
+        var add = new SKRect(b.Left + 10 * S, b.Bottom - footH, b.Left + 10 * S + aw, b.Bottom - 4 * S);
+        Circle(add.Left + 20 * S, add.MidY, 10 * S, Accent);
+        Icon("\uE710", add.Left + 20 * S, add.MidY, 9 * S, OnColor(Accent));
+        Text(addLbl, add.Left + 36 * S, Base(add.MidY, 13.5f), _textSemi, 13.5f * S, Accent);
+        AddRegion(add, () => _act.AddTask(), radius: 12 * S);
+
+        var list = new SKRect(b.Left, headY + 12 * S, b.Right, add.Top - 2 * S);
         if (tasks.Count == 0)
         {
-            Icon("\uE73E", b.MidX, list.Top + 44 * S, 24 * S, Fg3);
-            Text(Loc.T("tasks.empty"), b.MidX, list.Top + 80 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            Text(Loc.T("tasks.none"), b.MidX, list.MidY + 4 * S, _text, 13.5f * S, Fg3, SKTextAlign.Center);
             return;
         }
 
-        float rowH = 42 * S;
-        float scroll = BeginScroll(ViewKind.Tasks, list, tasks.Count * rowH + 8 * S);
+        float rowH = 48 * S;
+        float scroll = BeginScroll(ViewKind.Tasks, list, tasks.Count * rowH + 4 * S);
         float y = list.Top - scroll;
 
         for (int i = 0; i < tasks.Count; i++, y += rowH)
         {
             if (y + rowH < list.Top || y > list.Bottom) continue;
             var item = tasks[i];
-            var row = new SKRect(b.Left + 10 * S, y, b.Right - 10 * S, y + rowH);
-            float midY = row.MidY;
+            var row = new SKRect(b.Left + 8 * S, y, b.Right - 8 * S, y + rowH);
             int idx = i;
 
-            // Edit area (whole row) first so the check/remove buttons sit on top of it.
-            AddRegion(new SKRect(row.Left + 40 * S, row.Top + 2 * S, row.Right - 36 * S, row.Bottom - 2 * S),
+            float cbX = b.Left + padX + 11 * S, midY = row.MidY;
+            float tx = cbX + 22 * S;
+            float removeX = row.Right - 18 * S;
+
+            AddRegion(new SKRect(tx - 6 * S, row.Top + 2 * S, removeX - 16 * S, row.Bottom - 2 * S),
                 () => _act.BeginEditTask(idx), radius: 12 * S);
 
-            // Round checkbox.
-            float cbX = row.Left + 20 * S, cbR = 9.5f * S;
+            // Reminders checkbox: hollow ring; completed = colored ring with a solid dot.
             float done = Anim("task.done." + i, item.Done ? 1 : 0, 16);
-            if (done > 0.01f) Circle(cbX, midY, cbR * (0.6f + 0.4f * done), Accent.WithAlpha((byte)(255 * done)));
-            using (var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.6f * S, Color = Lerp(White(0.4f), Accent, done) })
-                _c.DrawCircle(cbX, midY, cbR, ring);
-            if (done > 0.5f) Icon("\uE73E", cbX, midY, 10 * S, OnColor(Accent));
-            AddRegion(new SKRect(cbX - 16 * S, row.Top, cbX + 16 * S, row.Bottom), () => _act.ToggleTask(idx), radius: 14 * S);
+            using (var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.6f * S, Color = Lerp(White(0.32f), Accent, done) })
+                _c.DrawCircle(cbX, midY, 11 * S, ring);
+            if (done > 0.01f) Circle(cbX, midY, 7.5f * S * done, Accent);
+            AddRegion(new SKRect(cbX - 17 * S, row.Top, cbX + 17 * S, row.Bottom), () => _act.ToggleTask(idx), radius: 16 * S);
 
-            float tx = cbX + 20 * S;
-            float removeX = row.Right - 16 * S;
-            float textRight = removeX - 18 * S;
-
-            if (item.DueAt is not null)
+            float maxW = removeX - 14 * S - tx;
+            bool hasDue = item.DueAt is not null;
+            float titleY = hasDue ? midY - 2 * S : Base(midY, 14);
+            Text(Truncate(item.Text, _text, 14 * S, maxW), tx, titleY, _text, 14 * S, item.Done ? Fg3 : Fg);
+            if (hasDue)
             {
-                string label = FormatDue(item);
-                bool overdue = item.IsOverdue;
-                bool today = item.DueAt.Value.Date == DateTime.Today;
-                var col = overdue ? Danger : item.Done ? Fg3 : today ? Accent : Fg2;
-                float dw = Measure(label, _textSemi, 10.5f * S) + 16 * S;
-                var chip = new SKRect(textRight - dw, midY - 10 * S, textRight, midY + 10 * S);
-                RoundRect(chip, chip.Height / 2, overdue ? Danger.WithAlpha(40) : White(0.07f));
-                Text(label, chip.MidX, Base(midY, 10.5f), _textSemi, 10.5f * S, col, SKTextAlign.Center);
-                textRight = chip.Left - 8 * S;
+                var col = item.IsOverdue ? IosRed : Fg2;
+                if (item.Done) col = Fg3;
+                Text(FormatDue(item), tx, midY + 14 * S, _text, 11.5f * S, col);
             }
 
-            string txt = Truncate(item.Text, _text, 13.5f * S, Math.Max(20 * S, textRight - tx));
-            Text(txt, tx, Base(midY, 13.5f), _text, 13.5f * S, item.Done ? Fg3 : Fg);
-            if (item.Done)
-            {
-                float w = Measure(txt, _text, 13.5f * S);
-                using var strike = new SKPaint { IsAntialias = true, Color = Fg3, StrokeWidth = 1.2f * S };
-                _c.DrawLine(tx, midY, tx + w, midY, strike);
-            }
-
-            // Remove "x": revealed on row hover.
+            // Remove: small gray "x" that appears on hover.
             float show = Anim("task.x." + i, Hot(row) ? 1 : 0, 14);
-            if (show > 0.01f) Icon("\uE711", removeX, midY, 10.5f * S, White(0.6f * show));
+            if (show > 0.01f)
+            {
+                Circle(removeX, midY, 10 * S, White(0.12f * show));
+                Icon("\uE711", removeX, midY, 8 * S, White(0.7f * show));
+            }
             AddRegion(new SKRect(removeX - 13 * S, midY - 13 * S, removeX + 13 * S, midY + 13 * S),
-                () => _act.RemoveTask(idx), radius: 13 * S);
+                () => _act.RemoveTask(idx), radius: 13 * S, hover: false);
 
-            if (i < tasks.Count - 1)
-                Hline(tx, row.Right - 10 * S, row.Bottom);
+            if (i < tasks.Count - 1) Hline(tx, row.Right, row.Bottom);
         }
 
         EndScroll(ViewKind.Tasks, list);
     }
 
+    /// <summary>iOS sheet-style editor: Cancel / title / Save bar, then grouped rows.</summary>
     private void DrawComposer(SKRect b)
     {
         var comp = _state.Composer;
-        float padX = 20 * S;
-        float left = b.Left + padX, right = b.Right - padX;
+        float barCy = b.Top + 24 * S;
 
-        float y = b.Top + 18 * S;
-        Text(Loc.T(comp.EditIndex >= 0 ? "tab.tasks" : "tasks.new"), left, y + 12 * S, _display, 16 * S, Fg);
-        y += 26 * S;
+        TextButton(Loc.T("tasks.cancel"), b.Left + 20 * S, barCy, _text, Accent, SKTextAlign.Left, () => _act.ComposerCancel());
+        Text(Loc.T(comp.EditIndex >= 0 ? "tasks.edit" : "tasks.new"), b.MidX, Base(barCy, 14), _textSemi, 14 * S, Fg, SKTextAlign.Center);
+        bool canSave = comp.Text.Trim().Length > 0;
+        if (canSave)
+            TextButton(Loc.T("tasks.save"), b.Right - 20 * S, barCy, _textSemi, Accent, SKTextAlign.Right, () => _act.ComposerCommit());
+        else
+            Text(Loc.T("tasks.save"), b.Right - 20 * S, Base(barCy, 14), _textSemi, 14 * S, Fg3, SKTextAlign.Right);
+
+        float rowH = RowH * S;
 
         // ---- text field ----
-        float fieldH = 40 * S;
-        var field = new SKRect(left, y, right, y + fieldH);
-        RoundRect(field, 12 * S, White(0.08f));
-        using (var border = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.5f * S, Color = Accent })
-            _c.DrawRoundRect(field, 12 * S, 12 * S, border);
-
-        float tsize = 14 * S;
-        float tbase = Base(field.MidY, 14);
-        float textX = field.Left + 14 * S;
+        float y = b.Top + 46 * S;
+        var card = Card(y, rowH, b);
+        float textX = card.Left + 14 * S, tbase = Base(y + rowH / 2, 14);
         string content = comp.Text;
-        if (content.Length == 0) Text(Loc.T("tasks.placeholder"), textX, tbase, _text, tsize, Fg3);
-        else Text(content, textX, tbase, _text, tsize, Fg);
-
+        if (content.Length == 0) Text(Loc.T("tasks.placeholder"), textX, tbase, _text, 14 * S, Fg3);
+        else Text(Truncate(content, _text, 14 * S, card.Width - 28 * S), textX, tbase, _text, 14 * S, Fg);
         if (((int)(_time * 2) & 1) == 0)
         {
             int caret = Math.Clamp(comp.Caret, 0, content.Length);
-            float cx = textX + Measure(content[..caret], _text, tsize);
-            using var cp = new SKPaint { IsAntialias = true, Color = Accent, StrokeWidth = 1.6f * S };
-            _c.DrawLine(cx, field.MidY - 10 * S, cx, field.MidY + 10 * S, cp);
+            float cx = Math.Min(textX + Measure(content[..caret], _text, 14 * S), card.Right - 12 * S);
+            using var cp = new SKPaint { IsAntialias = true, Color = Accent, StrokeWidth = 2 * S };
+            _c.DrawLine(cx, y + rowH / 2 - 10 * S, cx, y + rowH / 2 + 10 * S, cp);
         }
         _animating = true; // caret blink
-        y += fieldH + 14 * S;
 
-        // ---- date row ----
-        float h = 30 * S;
-        float labelW = 52 * S;
-        Text(Loc.T("tasks.date"), left, Base(y + h / 2, 12), _textSemi, 12 * S, Fg2);
-        float rx = left + labelW;
-        if (!comp.HasDate)
-        {
-            rx += Chip(rx, y, h, Loc.T("tasks.today"), false, () => _act.ComposerQuickDate(0)) + 8 * S;
-            Chip(rx, y, h, Loc.T("tasks.tomorrow"), false, () => _act.ComposerQuickDate(1));
-        }
-        else
-        {
-            SquareBtn(new SKRect(rx, y, rx + h, y + h), "\uE76B", () => _act.ComposerAdjustDate(-1));
-            var pill = new SKRect(rx + h + 6 * S, y, rx + h + 6 * S + 108 * S, y + h);
-            RoundRect(pill, h / 2, Accent);
-            Text(FormatDate(comp.Date), pill.MidX, Base(pill.MidY, 12.5f), _textSemi, 12.5f * S, OnColor(Accent), SKTextAlign.Center);
-            float ax = pill.Right + 6 * S;
-            SquareBtn(new SKRect(ax, y, ax + h, y + h), "\uE76C", () => _act.ComposerAdjustDate(1));
-            SquareBtn(new SKRect(ax + h + 10 * S, y, ax + 2 * h + 10 * S, y + h), "\uE711", () => _act.ComposerClearDate());
-        }
-        y += h + 12 * S;
+        // ---- date / time ----
+        y += rowH + 14 * S;
+        card = Card(y, rowH * 2, b);
 
-        // ---- time row ----
-        Text(Loc.T("tasks.time"), left, Base(y + h / 2, 12), _textSemi, 12 * S, Fg2);
-        float tx = left + labelW;
-        if (!comp.HasDate)
+        // Date row: [icon] Data  ‹ Hoje ›  (switch)
+        float cy = y + rowH / 2;
+        IconTile(card.Left + 14 * S, cy, "\uE787", IosRed);
+        Text(Loc.T("tasks.date"), card.Left + 50 * S, Base(cy, 14), _text, 14 * S, Fg);
+        float swRight = card.Right - 14 * S;
+        Switch(swRight, cy, comp.HasDate, "cmp.date");
+        AddRegion(new SKRect(swRight - 48 * S, cy - 18 * S, swRight + 6 * S, cy + 18 * S),
+            () => { if (comp.HasDate) _act.ComposerClearDate(); else _act.ComposerQuickDate(0); }, radius: 16 * S, hover: false);
+        if (comp.HasDate)
         {
-            Text("—", tx, Base(y + h / 2, 12.5f), _text, 12.5f * S, Fg3);
+            string d = FormatDate(comp.Date);
+            float dw = Math.Max(70 * S, Measure(d, _textSemi, 13 * S) + 10 * S);
+            float right = swRight - 56 * S;
+            MiniButton(right - 11 * S, cy, "\uE76C", () => _act.ComposerAdjustDate(1));
+            Text(d, right - 26 * S - dw / 2, Base(cy, 13), _textSemi, 13 * S, Accent, SKTextAlign.Center);
+            MiniButton(right - 26 * S - dw - 15 * S, cy, "\uE76B", () => _act.ComposerAdjustDate(-1));
         }
-        else if (!comp.HasTime)
-        {
-            Chip(tx, y, h, Loc.T("tasks.addtime"), false, () => _act.ComposerToggleTime());
-        }
-        else
-        {
-            // [-] HH [+] : [-] MM [+]  [x]
-            float sh = h;
-            SquareBtn(new SKRect(tx, y, tx + sh, y + sh), "\uE738", () => _act.ComposerAdjustHour(-1));
-            string hh = $"{comp.Hour:00}";
-            Text(hh, tx + sh + 22 * S, Base(y + h / 2, 17), _display, 17 * S, Fg, SKTextAlign.Center);
-            float hx = tx + sh + 44 * S;
-            SquareBtn(new SKRect(hx, y, hx + sh, y + sh), "\uE710", () => _act.ComposerAdjustHour(1));
-            Text(":", hx + sh + 9 * S, Base(y + h / 2, 17), _display, 17 * S, Fg3, SKTextAlign.Center);
-            float mx = hx + sh + 18 * S;
-            SquareBtn(new SKRect(mx, y, mx + sh, y + sh), "\uE738", () => _act.ComposerAdjustMinute(-5));
-            Text($"{comp.Minute:00}", mx + sh + 22 * S, Base(y + h / 2, 17), _display, 17 * S, Fg, SKTextAlign.Center);
-            float mx2 = mx + sh + 44 * S;
-            SquareBtn(new SKRect(mx2, y, mx2 + sh, y + sh), "\uE710", () => _act.ComposerAdjustMinute(5));
-            SquareBtn(new SKRect(mx2 + sh + 10 * S, y, mx2 + 2 * sh + 10 * S, y + sh), "\uE711", () => _act.ComposerToggleTime());
-        }
+        Hline(card.Left + 50 * S, card.Right, y + rowH);
 
-        // ---- actions ----
-        float btnH = 38 * S;
-        float by = b.Bottom - btnH - 8 * S;
-        float gap = 10 * S;
-        float bw = (right - left - gap) / 2f;
-        var cancel = new SKRect(left, by, left + bw, by + btnH);
-        RoundRect(cancel, btnH / 2, White(0.1f));
-        Text(Loc.T("tasks.cancel"), cancel.MidX, Base(cancel.MidY, 13.5f), _textSemi, 13.5f * S, Fg, SKTextAlign.Center);
-        AddRegion(cancel, () => _act.ComposerCancel());
-
-        bool canSave = comp.Text.Trim().Length > 0;
-        var save = new SKRect(left + bw + gap, by, right, by + btnH);
-        RoundRect(save, btnH / 2, canSave ? Accent : Accent.WithAlpha(90));
-        Text(Loc.T("tasks.save"), save.MidX, Base(save.MidY, 13.5f), _textSemi, 13.5f * S, OnColor(Accent), SKTextAlign.Center);
-        if (canSave) AddRegion(save, () => _act.ComposerCommit(), dark: true);
+        // Time row: [icon] Hora  − 09 + : − 30 +  (switch)
+        cy = y + rowH * 1.5f;
+        IconTile(card.Left + 14 * S, cy, "\uE823", IosBlue);
+        Text(Loc.T("tasks.time"), card.Left + 50 * S, Base(cy, 14), _text, 14 * S, Fg);
+        Switch(swRight, cy, comp.HasTime, "cmp.time");
+        AddRegion(new SKRect(swRight - 48 * S, cy - 18 * S, swRight + 6 * S, cy + 18 * S),
+            () => _act.ComposerToggleTime(), radius: 16 * S, hover: false);
+        if (comp.HasTime)
+        {
+            float x = swRight - 62 * S;
+            MiniButton(x - 11 * S, cy, "\uE710", () => _act.ComposerAdjustMinute(5));
+            Text($"{comp.Minute:00}", x - 36 * S, Base(cy, 15), _display, 15 * S, Accent, SKTextAlign.Center);
+            MiniButton(x - 61 * S, cy, "\uE738", () => _act.ComposerAdjustMinute(-5));
+            Text(":", x - 80 * S, Base(cy, 15), _display, 15 * S, Fg3, SKTextAlign.Center);
+            MiniButton(x - 99 * S, cy, "\uE710", () => _act.ComposerAdjustHour(1));
+            Text($"{comp.Hour:00}", x - 124 * S, Base(cy, 15), _display, 15 * S, Accent, SKTextAlign.Center);
+            MiniButton(x - 149 * S, cy, "\uE738", () => _act.ComposerAdjustHour(-1));
+        }
     }
 
     // =====================================================================
@@ -1608,90 +1580,100 @@ public sealed class Renderer
     }
 
     // =====================================================================
-    // System monitor
+    // System monitor (iOS widget style)
     // =====================================================================
-
-    private static readonly SKColor RamColor = new(100, 210, 255);
-    private static readonly SKColor NetColor = new(48, 209, 88);
 
     private void DrawMonitor(SKRect b)
     {
         var m = _state.Monitor;
-        float pad = 14 * S, gap = 8 * S;
-        float top = b.Top + 14 * S, bottom = b.Bottom - 4 * S;
-        float cw = (b.Width - pad * 2 - gap * 2) / 3f;
+        float pad = 14 * S, gap = 10 * S;
+        float top = b.Top + 12 * S, bottom = b.Bottom - 6 * S;
+        float tileW = (b.Width - pad * 2 - gap * 2) * 0.28f;
 
-        var c1 = new SKRect(b.Left + pad, top, b.Left + pad + cw, bottom);
-        var c2 = new SKRect(c1.Right + gap, top, c1.Right + gap + cw, bottom);
-        var c3 = new SKRect(c2.Right + gap, top, b.Right - pad, bottom);
+        var t1 = new SKRect(b.Left + pad, top, b.Left + pad + tileW, bottom);
+        var t2 = new SKRect(t1.Right + gap, top, t1.Right + gap + tileW, bottom);
+        var t3 = new SKRect(t2.Right + gap, top, b.Right - pad, bottom);
 
         float cpu = Anim("mon.cpu", m.CpuPercent, 6);
         float ram = Anim("mon.ram", m.RamPercent, 6);
 
-        MonitorCard(c1, Loc.T("monitor.cpu"), m.HasData ? $"{Math.Round(cpu)}%" : "—", null,
-            m.CpuHistory, 100f, Accent, null, null);
-        MonitorCard(c2, Loc.T("monitor.ram"), m.HasData ? $"{Math.Round(ram)}%" : "—",
-            m.HasData ? $"{m.RamUsedGb:0.0} / {m.RamTotalGb:0} GB" : null,
-            m.RamHistory, 100f, RamColor, null, null);
-
-        float netMax = 64 * 1024; // keep idle noise from filling the chart
-        foreach (var v in m.DownHistory) netMax = Math.Max(netMax, v);
-        foreach (var v in m.UpHistory) netMax = Math.Max(netMax, v);
-        MonitorCard(c3, Loc.T("monitor.net"),
-            m.HasData ? "\u2193 " + MonitorService.FormatRate(m.NetDownBps) : "—",
-            m.HasData ? "\u2191 " + MonitorService.FormatRate(m.NetUpBps) : null,
-            m.DownHistory, netMax, NetColor, m.UpHistory, White(0.45f), smallValue: true);
+        GaugeTile(t1, Loc.T("monitor.cpu"), "", cpu, m.HasData, IosBlue,
+            string.Format(Loc.T("monitor.cores"), Environment.ProcessorCount));
+        GaugeTile(t2, Loc.T("monitor.ram"), "", ram, m.HasData, IosPurple,
+            m.HasData ? string.Format(Loc.T("monitor.ramof"), m.RamUsedGb.ToString("0.0"), m.RamTotalGb.ToString("0")) : "");
+        NetworkTile(t3, m);
     }
 
-    private void MonitorCard(SKRect r, string label, string value, string? sub,
-        float[] history, float max, SKColor color, float[]? history2, SKColor? color2, bool smallValue = false)
+    /// <summary>Widget with an open-bottom ring gauge (Apple Watch / Battery widget look).</summary>
+    private void GaugeTile(SKRect r, string label, string glyph, float percent, bool hasData, SKColor color, string sub)
     {
-        RoundRect(r, 16 * S, Surface);
-        float x = r.Left + 12 * S;
-        Text(label, x, r.Top + 22 * S, _textSemi, 11 * S, Fg2);
-        float vs = smallValue ? 14 : 22;
-        Text(Truncate(value, _display, vs * S, r.Width - 20 * S), x, r.Top + (smallValue ? 46 : 52) * S, _display, vs * S, Fg);
-        if (sub != null)
-            Text(Truncate(sub, _text, 10.5f * S, r.Width - 20 * S), x, r.Top + (smallValue ? 64 : 70) * S, _text, 10.5f * S, Fg3);
+        RoundRect(r, 20 * S, Surface);
+        Text(label, r.Left + 14 * S, r.Top + 24 * S, _textSemi, 12 * S, Fg2);
 
-        var chart = new SKRect(r.Left + 1 * S, r.Top + 82 * S, r.Right - 1 * S, r.Bottom - 1 * S);
-        _c.Save();
-        _c.ClipRoundRect(new SKRoundRect(new SKRect(r.Left, r.Top, r.Right, r.Bottom), 16 * S, 16 * S), SKClipOperation.Intersect, true);
-        if (history2 != null && color2 is { } c2) Sparkline(chart, history2, max, c2, fill: false);
-        Sparkline(chart, history, max, color, fill: true);
-        _c.Restore();
+        // Shift toward orange/red under heavy load, like Apple's battery colors.
+        float p = Clamp01(percent / 100f);
+        var col = p > 0.9f ? IosRed : p > 0.75f ? IosOrange : color;
+
+        float ringR = Math.Min(r.Width / 2 - 18 * S, 34 * S), stroke = 7 * S;
+        float cx = r.MidX, cy = r.Top + 40 * S + ringR;
+        var oval = new SKRect(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+        const float start = 135, sweep = 270;
+        using (var tp = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = col.WithAlpha(46), StrokeCap = SKStrokeCap.Round })
+            _c.DrawArc(oval, start, sweep, false, tp);
+        if (hasData && p > 0.003f)
+        {
+            using var ap = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = stroke, Color = col, StrokeCap = SKStrokeCap.Round };
+            _c.DrawArc(oval, start, sweep * p, false, ap);
+        }
+        Text(hasData ? $"{Math.Round(percent)}%" : "—", cx, cy + 6 * S, _display, 17 * S, Fg, SKTextAlign.Center);
+        if (!string.IsNullOrEmpty(glyph)) Icon(glyph, cx, cy + ringR - 2 * S, 10 * S, col);
+
+        if (!string.IsNullOrEmpty(sub))
+            Text(Truncate(sub, _text, 11 * S, r.Width - 16 * S), cx, r.Bottom - 14 * S, _text, 11 * S, Fg3, SKTextAlign.Center);
     }
 
-    private void Sparkline(SKRect area, float[] data, float max, SKColor color, bool fill)
+    /// <summary>Wide widget: current rates and a Screen-Time-style bar chart of recent download.</summary>
+    private void NetworkTile(SKRect r, MonitorSnapshot m)
     {
-        if (data.Length < 2 || max <= 0) return;
-        using var path = new SKPath();
-        float step = area.Width / (data.Length - 1);
-        for (int i = 0; i < data.Length; i++)
+        RoundRect(r, 20 * S, Surface);
+        float x = r.Left + 14 * S;
+        Text(Loc.T("monitor.net"), x, r.Top + 24 * S, _textSemi, 12 * S, Fg2);
+
+        string down = m.HasData ? MonitorService.FormatRate(m.NetDownBps) : "—";
+        string up = m.HasData ? MonitorService.FormatRate(m.NetUpBps) : "—";
+        Icon("\uE74B", x + 5 * S, r.Top + 45 * S, 10 * S, IosGreen);
+        Text(down, x + 15 * S, r.Top + 50 * S, _display, 16 * S, Fg);
+        Icon("\uE74A", x + 5 * S, r.Top + 64 * S, 9 * S, IosTeal);
+        Text(up, x + 15 * S, r.Top + 68 * S, _textSemi, 11.5f * S, Fg2);
+
+        // Bars: pair up samples so there are fewer, chunkier bars.
+        var hist = m.DownHistory;
+        int bars = Math.Max(1, hist.Length / 2);
+        float max = 64 * 1024;
+        var vals = new float[bars];
+        for (int i = 0; i < bars; i++)
         {
-            float v = Clamp01(data[i] / max);
-            float px = area.Left + i * step;
-            float py = area.Bottom - 6 * S - v * (area.Height - 12 * S);
-            if (i == 0) path.MoveTo(px, py); else path.LineTo(px, py);
+            float v = Math.Max(hist.ElementAtOrDefault(i * 2), hist.ElementAtOrDefault(i * 2 + 1));
+            vals[i] = v;
+            max = Math.Max(max, v);
         }
 
-        if (fill)
+        var chart = new SKRect(r.Left + 14 * S, r.Top + 80 * S, r.Right - 14 * S, r.Bottom - 14 * S);
+        // Light guide lines.
+        for (int g = 0; g <= 2; g++)
         {
-            using var area2 = new SKPath(path);
-            area2.LineTo(area.Right, area.Bottom);
-            area2.LineTo(area.Left, area.Bottom);
-            area2.Close();
-            using var fp = new SKPaint { IsAntialias = true };
-            fp.Shader = SKShader.CreateLinearGradient(new SKPoint(0, area.Top), new SKPoint(0, area.Bottom),
-                new[] { color.WithAlpha(90), color.WithAlpha(0) }, new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            _c.DrawPath(area2, fp);
+            float gy = chart.Bottom - chart.Height * g / 2f;
+            Hline(chart.Left, chart.Right, gy);
         }
-        using var sp = new SKPaint
+        float slot = chart.Width / bars, bw = Math.Max(2 * S, slot * 0.58f);
+        for (int i = 0; i < bars; i++)
         {
-            IsAntialias = true, IsStroke = true, StrokeWidth = 1.6f * S, Color = color,
-            StrokeJoin = SKStrokeJoin.Round, StrokeCap = SKStrokeCap.Round,
-        };
-        _c.DrawPath(path, sp);
+            float h = Math.Max(2 * S, chart.Height * Clamp01(vals[i] / max));
+            float bx = chart.Left + i * slot + (slot - bw) / 2;
+            var br = new SKRect(bx, chart.Bottom - h, bx + bw, chart.Bottom);
+            bool latest = i == bars - 1;
+            RoundRect(br, Math.Min(bw / 2, 3 * S), latest ? IosGreen : IosGreen.WithAlpha(150));
+        }
     }
 
     // =====================================================================
@@ -1763,74 +1745,85 @@ public sealed class Renderer
     }
 
     // =====================================================================
-    // Settings
+    // Settings (iOS Settings style)
     // =====================================================================
 
-    private const float RowH = 42;
+    private const float RowH = 44;
 
     private void DrawSettings(SKRect b)
     {
         var st = _state.Settings;
-        var list = new SKRect(b.Left, b.Top + 6 * S, b.Right, b.Bottom);
+        var list = new SKRect(b.Left, b.Top, b.Right, b.Bottom);
         float scroll = BeginScroll(ViewKind.Settings, list, _settingsContentH);
-        float y = list.Top - scroll + 8 * S;
+        float y = list.Top - scroll + 6 * S;
         float startY = y;
         float rowH = RowH * S;
+
+        // Large title, scrolls away with the content.
+        Text(Loc.T("tab.settings"), b.Left + 24 * S, y + 30 * S, _displayBold, 26 * S, Fg);
+        y += 44 * S;
 
         // ---- Appearance ----
         y = SectionHeader(Loc.T("section.appearance"), y, b);
         var card = Card(y, rowH * 5, b);
         SwatchRow(card, y);
-        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        y = NextRow(card, y);
         var styles = new[] { IslandStyle.Attached, IslandStyle.Floating };
-        SegmentRow(card, y, Loc.T("settings.style"),
-            new[] { Loc.T("style.Attached"), Loc.T("style.Floating") },
-            Array.IndexOf(styles, st.Style), i => _act.SetStyle(styles[i]), "seg.style");
-        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
-        SwitchRow(card, y, Loc.T("settings.artcolor"), st.UseArtColor, () => _act.SetUseArtColor(!st.UseArtColor), "sw.art");
-        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        SegmentRow(card, y, Loc.T("settings.style"), new[] { Loc.T("style.Attached"), Loc.T("style.Floating") },
+            Array.IndexOf(styles, st.Style), i => _act.SetStyle(styles[i]), "seg.style", "\uE7F4", IosGray);
+        y = NextRow(card, y);
+        SwitchRow(card, y, Loc.T("settings.artcolor"), st.UseArtColor, () => _act.SetUseArtColor(!st.UseArtColor), "sw.art", "\uE8D6", IosPink);
+        y = NextRow(card, y);
         var langs = new[] { AppLanguage.Portuguese, AppLanguage.English };
         SegmentRow(card, y, Loc.T("settings.language"), new[] { "PT", "EN" },
-            Array.IndexOf(langs, st.Language), i => _act.SetLanguage(langs[i]), "seg.lang");
-        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+            Array.IndexOf(langs, st.Language), i => _act.SetLanguage(langs[i]), "seg.lang", "\uE774", IosBlue);
+        y = NextRow(card, y);
         var sides = new[] { IslandSide.Left, IslandSide.Center, IslandSide.Right };
-        SegmentRow(card, y, Loc.T("settings.position"),
-            new[] { Loc.T("pos.Left"), Loc.T("pos.Center"), Loc.T("pos.Right") },
-            Array.IndexOf(sides, st.Position), i => _act.SetPosition(sides[i]), "seg.pos");
+        SegmentRow(card, y, Loc.T("settings.position"), new[] { Loc.T("pos.Left"), Loc.T("pos.Center"), Loc.T("pos.Right") },
+            Array.IndexOf(sides, st.Position), i => _act.SetPosition(sides[i]), "seg.pos", "\uE8E3", IosIndigo);
         y += rowH;
+        y = Footer(Loc.T("footer.style"), y, b);
 
         // ---- Behavior ----
-        y = SectionHeader(Loc.T("section.behavior"), y + 14 * S, b);
+        y = SectionHeader(Loc.T("section.behavior"), y, b);
         card = Card(y, rowH * 2, b);
         var modes = new[] { ExpandMode.Click, ExpandMode.Hover };
-        SegmentRow(card, y, Loc.T("settings.expandmode"),
-            new[] { Loc.T("expandmode.Click"), Loc.T("expandmode.Hover") },
-            Array.IndexOf(modes, st.ExpandMode), i => _act.SetExpandMode(modes[i]), "seg.expand");
-        y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+        SegmentRow(card, y, Loc.T("settings.expandmode"), new[] { Loc.T("expandmode.Click"), Loc.T("expandmode.Hover") },
+            Array.IndexOf(modes, st.ExpandMode), i => _act.SetExpandMode(modes[i]), "seg.expand", "\uE962", IosTeal);
+        y = NextRow(card, y);
         SwitchRow(card, y, Loc.T("settings.startup"), st.StartWithWindows,
-            () => _act.SetStartWithWindows(!st.StartWithWindows), "sw.startup");
-        y += rowH;
+            () => _act.SetStartWithWindows(!st.StartWithWindows), "sw.startup", "\uE7E8", IosGreen);
+        y += rowH + 22 * S;
 
         // ---- Tabs ----
-        y = SectionHeader(Loc.T("section.tabs"), y + 14 * S, b);
-        y = TabChips(y, b);
+        y = SectionHeader(Loc.T("section.tabs"), y, b);
+        var tabs = AppSettings.ToggleableTabs;
+        card = Card(y, rowH * tabs.Length, b);
+        for (int i = 0; i < tabs.Length; i++)
+        {
+            var t = tabs[i];
+            SwitchRow(card, y, TabLabel(t), st.EnabledTabs.Contains(t), () => _act.ToggleTab(t), "sw.tab." + t, TabIcon(t), TabColor(t));
+            y = i < tabs.Length - 1 ? NextRow(card, y) : y + rowH;
+        }
+        y += 22 * S;
 
         // ---- Alerts ----
-        y = SectionHeader(Loc.T("section.alerts"), y + 14 * S, b);
+        y = SectionHeader(Loc.T("section.alerts"), y, b);
         var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection };
         string[] kindKeys = { "alert.volume", "alert.brightness", "alert.battery", "alert.connection" };
         string[] kindIcons = { "\uE767", "\uE706", "\uE83F", "\uE701" };
+        SKColor[] kindColors = { IosPink, IosYellow, IosGreen, IosBlue };
         card = Card(y, rowH * kinds.Length, b);
         for (int i = 0; i < kinds.Length; i++)
         {
             var k = kinds[i];
-            SwitchRow(card, y, Loc.T(kindKeys[i]), IsAlertOn(k), () => _act.ToggleAlert(k), "sw.alert." + k, kindIcons[i]);
-            y += rowH;
-            if (i < kinds.Length - 1) Hline(card.Left + 44 * S, card.Right, y);
+            SwitchRow(card, y, Loc.T(kindKeys[i]), IsAlertOn(k), () => _act.ToggleAlert(k), "sw.alert." + k, kindIcons[i], kindColors[i]);
+            y = i < kinds.Length - 1 ? NextRow(card, y) : y + rowH;
         }
+        y += 22 * S;
 
         // ---- Calendar ----
-        y = SectionHeader(Loc.T("section.calendar"), y + 14 * S, b);
+        y = SectionHeader(Loc.T("section.calendar"), y, b);
         bool connected = !string.IsNullOrWhiteSpace(st.CalendarUrl);
         if (connected)
         {
@@ -1843,104 +1836,166 @@ public sealed class Renderer
                 CalendarStatus.Error => Loc.T("update.failed"),
                 _ => "",
             };
-            Icon("\uE787", card.Left + 24 * S, y + rowH / 2, 13 * S, Accent);
-            Text(Loc.T("settings.cal.connected"), card.Left + 44 * S, Base(y + rowH / 2, 13), _text, 13 * S, Fg);
-            Text(status, card.Right - 14 * S, Base(y + rowH / 2, 12), _text, 12 * S,
-                cal.Status == CalendarStatus.Error ? Danger : Fg3, SKTextAlign.Right);
-            y += rowH; Hline(card.Left + 14 * S, card.Right, y);
+            InfoRow(card, y, Loc.T("settings.cal.connected"), status, "\uE787", IosRed,
+                cal.Status == CalendarStatus.Error ? IosRed : Fg3);
+            y = NextRow(card, y);
             SwitchRow(card, y, Loc.T("settings.cal.reminders"), st.CalendarReminders,
-                () => _act.SetCalendarReminders(!st.CalendarReminders), "sw.calrem");
-            y += rowH; Hline(card.Left + 14 * S, card.Right, y);
-            ButtonRow(card, y, Loc.T("settings.cal.remove"), Danger, () => _act.DisconnectCalendar());
-            y += rowH;
+                () => _act.SetCalendarReminders(!st.CalendarReminders), "sw.calrem", "\uEA8F", IosOrange);
+            y = NextRow(card, y);
+            ButtonRow(card, y, Loc.T("settings.cal.remove"), IosRed, () => _act.DisconnectCalendar(), centered: true);
+            y += rowH + 22 * S;
         }
         else
         {
-            var lines = Wrap(Loc.T("settings.cal.help"), _text, 11.5f * S, b.Width - 64 * S);
-            float helpH = (14 + lines.Count * 16) * S;
-            card = Card(y, helpH + rowH, b);
-            float ly = y + 22 * S;
-            foreach (var line in lines) { Text(line, card.Left + 14 * S, ly, _text, 11.5f * S, Fg2); ly += 16 * S; }
-            y += helpH; Hline(card.Left + 14 * S, card.Right, y);
-            ButtonRow(card, y, Loc.T("settings.cal.paste"), Accent, () => _act.PasteCalendarUrl(), "\uE71B");
+            card = Card(y, rowH, b);
+            ButtonRow(card, y, Loc.T("settings.cal.paste"), Accent, () => _act.PasteCalendarUrl(), icon: "\uE71B", tile: IosRed);
             y += rowH;
+            y = Footer(Loc.T("settings.cal.help"), y, b);
         }
 
         // ---- Clipboard ----
-        y = SectionHeader(Loc.T("section.clipboard"), y + 14 * S, b);
+        y = SectionHeader(Loc.T("section.clipboard"), y, b);
         card = Card(y, rowH, b);
         SwitchRow(card, y, Loc.T("settings.clippersist"), st.ClipboardPersist,
-            () => _act.SetClipboardPersist(!st.ClipboardPersist), "sw.clip");
+            () => _act.SetClipboardPersist(!st.ClipboardPersist), "sw.clip", "\uE77F", IosIndigo);
         y += rowH;
+        y = Footer(Loc.T("footer.clipboard"), y, b);
 
         // ---- Test ----
-        y += 14 * S;
         card = Card(y, rowH, b);
-        ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), "\uE7ED");
-        y += rowH + 12 * S;
+        ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), icon: "\uEA8F", tile: IosRed);
+        y += rowH + 18 * S;
+
+        Text($"WinIsland {AppVersion}", b.MidX, y + 4 * S, _text, 11 * S, Fg3, SKTextAlign.Center);
+        y += 22 * S;
 
         _settingsContentH = y - startY + 8 * S;
         EndScroll(ViewKind.Settings, list);
     }
 
-    private float _settingsContentH = 900;
+    private float _settingsContentH = 1200;
+
+    private static readonly string AppVersion =
+        (typeof(Renderer).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion
+         ?? typeof(Renderer).Assembly.GetName().Version?.ToString() ?? "").Split('+')[0];
+
+    private static SKColor TabColor(ViewKind v) => v switch
+    {
+        ViewKind.Music => IosPink,
+        ViewKind.Timer => IosOrange,
+        ViewKind.Tasks => IosBlue,
+        ViewKind.Agenda => IosRed,
+        ViewKind.Monitor => IosGreen,
+        ViewKind.Clipboard => IosIndigo,
+        ViewKind.Camera => IosGray,
+        _ => IosGray,
+    };
 
     private float SectionHeader(string title, float y, SKRect b)
     {
-        Text(title.ToUpperInvariant(), b.Left + 30 * S, y + 14 * S, _textSemi, 10.5f * S, Fg3);
+        Text(title.ToUpperInvariant(), b.Left + 32 * S, y + 14 * S, _text, 11 * S, Fg3);
         return y + 22 * S;
+    }
+
+    /// <summary>Gray explanatory text under a group, like iOS Settings footers.</summary>
+    private float Footer(string text, float y, SKRect b)
+    {
+        float ly = y + 18 * S;
+        foreach (var line in Wrap(text, _text, 11 * S, b.Width - 64 * S))
+        {
+            Text(line, b.Left + 32 * S, ly, _text, 11 * S, Fg3);
+            ly += 15 * S;
+        }
+        return ly + 14 * S;
     }
 
     private SKRect Card(float y, float h, SKRect b)
     {
         var r = new SKRect(b.Left + 16 * S, y, b.Right - 16 * S, y + h);
-        RoundRect(r, 14 * S, Surface);
+        RoundRect(r, 12 * S, new SKColor(255, 255, 255, 18));
         return r;
+    }
+
+    /// <summary>Advances to the next row, drawing the inset separator iOS uses.</summary>
+    private float NextRow(SKRect card, float y)
+    {
+        y += RowH * S;
+        Hline(card.Left + 52 * S, card.Right, y);
+        return y;
     }
 
     private SKRect RowRect(SKRect card, float y) => new(card.Left, y, card.Right, y + RowH * S);
 
-    private void SwitchRow(SKRect card, float y, string label, bool on, Action toggle, string key, string? icon = null)
+    /// <summary>App-icon style colored square with a white glyph.</summary>
+    private void IconTile(float left, float cy, string glyph, SKColor color)
+    {
+        float s = 27 * S;
+        var r = new SKRect(left, cy - s / 2, left + s, cy + s / 2);
+        using (var p = new SKPaint { IsAntialias = true })
+        {
+            p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, r.Top), new SKPoint(0, r.Bottom),
+                new[] { Lerp(color, SKColors.White, 0.12f), color }, null, SKShaderTileMode.Clamp);
+            _c.DrawRoundRect(r, 7 * S, 7 * S, p);
+        }
+        Icon(glyph, r.MidX, r.MidY, 14 * S, SKColors.White);
+    }
+
+    private float RowLabelX(SKRect card) => card.Left + 52 * S;
+
+    private void SwitchRow(SKRect card, float y, string label, bool on, Action toggle, string key, string icon, SKColor tile)
     {
         var row = RowRect(card, y);
-        float x = card.Left + 14 * S;
-        if (icon != null)
-        {
-            Icon(icon, x + 10 * S, row.MidY, 13 * S, Fg2);
-            x += 30 * S;
-        }
-        Text(label, x, Base(row.MidY, 13), _text, 13 * S, Fg);
+        IconTile(card.Left + 14 * S, row.MidY, icon, tile);
+        Text(label, RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
         Switch(card.Right - 14 * S, row.MidY, on, key);
-        AddRegion(SKRect.Inflate(row, -4 * S, -3 * S), toggle, radius: 10 * S);
+        AddRegion(SKRect.Inflate(row, -3 * S, -2 * S), toggle, radius: 10 * S);
     }
 
     private void SegmentRow(SKRect card, float y, string label, string[] options, int selected,
-        Action<int> pick, string key)
+        Action<int> pick, string key, string icon, SKColor tile)
     {
         var row = RowRect(card, y);
-        Text(label, card.Left + 14 * S, Base(row.MidY, 13), _text, 13 * S, Fg);
+        IconTile(card.Left + 14 * S, row.MidY, icon, tile);
+        Text(label, RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
         float segW = 0;
-        foreach (var o in options) segW = Math.Max(segW, Measure(o, _textSemi, 11.5f * S));
-        segW = (segW + 20 * S) * options.Length;
-        var seg = new SKRect(card.Right - 10 * S - segW, row.MidY - 14 * S, card.Right - 10 * S, row.MidY + 14 * S);
-        Segmented(seg, options, Math.Max(0, selected), pick, key, Accent);
+        foreach (var o in options) segW = Math.Max(segW, Measure(o, _textSemi, 12 * S));
+        segW = (segW + 22 * S) * options.Length;
+        var seg = new SKRect(card.Right - 12 * S - segW, row.MidY - 14 * S, card.Right - 12 * S, row.MidY + 14 * S);
+        Segmented(seg, options, Math.Max(0, selected), pick, key);
     }
 
-    private void ButtonRow(SKRect card, float y, string label, SKColor color, Action onClick, string? icon = null)
+    private void InfoRow(SKRect card, float y, string label, string value, string icon, SKColor tile, SKColor valueColor)
     {
         var row = RowRect(card, y);
-        float lw = Measure(label, _textSemi, 13 * S);
-        float iw = icon != null ? 20 * S : 0;
-        float x = row.MidX - (lw + iw) / 2;
-        if (icon != null) Icon(icon, x + 6 * S, row.MidY, 13 * S, color);
-        Text(label, x + iw, Base(row.MidY, 13), _textSemi, 13 * S, color);
-        AddRegion(SKRect.Inflate(row, -4 * S, -3 * S), onClick, radius: 10 * S);
+        IconTile(card.Left + 14 * S, row.MidY, icon, tile);
+        Text(label, RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
+        Text(value, card.Right - 14 * S, Base(row.MidY, 13), _text, 13 * S, valueColor, SKTextAlign.Right);
+    }
+
+    private void ButtonRow(SKRect card, float y, string label, SKColor color, Action onClick,
+        string? icon = null, SKColor? tile = null, bool centered = false)
+    {
+        var row = RowRect(card, y);
+        if (centered)
+        {
+            Text(label, row.MidX, Base(row.MidY, 14), _text, 14 * S, color, SKTextAlign.Center);
+        }
+        else
+        {
+            if (icon != null) IconTile(card.Left + 14 * S, row.MidY, icon, tile ?? color);
+            Text(label, icon != null ? RowLabelX(card) : card.Left + 16 * S, Base(row.MidY, 14), _text, 14 * S, color);
+            Icon("\uE76C", card.Right - 18 * S, row.MidY, 10 * S, Fg3); // disclosure chevron
+        }
+        AddRegion(SKRect.Inflate(row, -3 * S, -2 * S), onClick, radius: 10 * S);
     }
 
     private void SwatchRow(SKRect card, float y)
     {
         var row = RowRect(card, y);
-        Text(Loc.T("settings.accent"), card.Left + 14 * S, Base(row.MidY, 13), _text, 13 * S, Fg);
+        IconTile(card.Left + 14 * S, row.MidY, "\uE790", Accent);
+        Text(Loc.T("settings.accent"), RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
 
         var palette = AppSettings.AccentPalette;
         float r = 9 * S, gap = 8 * S;
@@ -1967,42 +2022,6 @@ public sealed class Renderer
         }
         bool custom = Array.IndexOf(palette, current) < 0;
         Swatch(custom ? (SKColor)(uint)current : White(0.14f), custom, () => _act.PickCustomAccent(), !custom);
-    }
-
-    /// <summary>Wrapping multi-select chips (one per tab). Returns the bottom Y.</summary>
-    private float TabChips(float y, SKRect b)
-    {
-        var tabs = AppSettings.ToggleableTabs;
-        float left = b.Left + 16 * S, right = b.Right - 16 * S;
-        float chipH = 30 * S, gap = 6 * S;
-
-        // Measure rows first to size the card.
-        var widths = tabs.Select(t => Measure(TabLabel(t), _textSemi, 12 * S) + 40 * S).ToArray();
-        int rows = 1; float cx = left + 10 * S;
-        foreach (var w in widths)
-        {
-            if (cx + w > right - 10 * S) { rows++; cx = left + 10 * S; }
-            cx += w + gap;
-        }
-        float cardH = rows * chipH + (rows - 1) * gap + 20 * S;
-        Card(y, cardH, b);
-
-        float x = left + 10 * S, cy = y + 10 * S;
-        for (int i = 0; i < tabs.Length; i++)
-        {
-            var t = tabs[i];
-            if (x + widths[i] > right - 10 * S) { x = left + 10 * S; cy += chipH + gap; }
-            var chip = new SKRect(x, cy, x + widths[i], cy + chipH);
-            bool on = _state.Settings.EnabledTabs.Contains(t);
-            float a = Anim("tabchip." + t, on ? 1 : 0, 16);
-            RoundRect(chip, chipH / 2, Lerp(White(0.06f), Accent.WithAlpha(60), a));
-            var col = Lerp(Fg2, Fg, a);
-            Icon(TabIcon(t), chip.Left + 16 * S, chip.MidY, 12 * S, Lerp(Fg3, Accent, a));
-            Text(TabLabel(t), chip.Left + 28 * S, Base(chip.MidY, 12), _textSemi, 12 * S, col);
-            AddRegion(chip, () => _act.ToggleTab(t));
-            x += widths[i] + gap;
-        }
-        return y + cardH;
     }
 
     private bool IsAlertOn(AlertKind kind) => kind switch
@@ -2052,67 +2071,94 @@ public sealed class Renderer
     // Controls
     // =====================================================================
 
-    private void Segmented(SKRect r, string[] options, int selected, Action<int> pick, string key, SKColor color)
+    /// <summary>iOS segmented control: gray track, lighter sliding thumb, white labels.</summary>
+    private void Segmented(SKRect r, string[] options, int selected, Action<int> pick, string key)
     {
-        RoundRect(r, r.Height / 2, White(0.08f));
+        RoundRect(r, Math.Min(9 * S, r.Height / 2), new SKColor(118, 118, 128, 60));
         float w = r.Width / options.Length;
         float pos = Anim(key, selected, 18);
-        var ind = new SKRect(r.Left + pos * w + 2.5f * S, r.Top + 2.5f * S, r.Left + (pos + 1) * w - 2.5f * S, r.Bottom - 2.5f * S);
-        RoundRect(ind, ind.Height / 2, color);
-        var on = OnColor(color);
+        var ind = new SKRect(r.Left + pos * w + 2 * S, r.Top + 2 * S, r.Left + (pos + 1) * w - 2 * S, r.Bottom - 2 * S);
+        using (var sh = new SKPath())
+        {
+            sh.AddRoundRect(ind, 7 * S, 7 * S);
+            SoftShadow(sh, new SKColor(0, 0, 0, 70), 3 * S, 1.5f * S, "seg");
+        }
+        RoundRect(ind, Math.Min(7 * S, ind.Height / 2), new SKColor(99, 99, 104));
+
+        // Hairline dividers between unselected neighbors.
+        for (int i = 1; i < options.Length; i++)
+        {
+            if (i == selected || i == selected + 1) continue;
+            float dx = r.Left + i * w;
+            using var dp = new SKPaint { IsAntialias = true, Color = White(0.14f), StrokeWidth = 1 * S };
+            _c.DrawLine(dx, r.Top + 8 * S, dx, r.Bottom - 8 * S, dp);
+        }
+
         for (int i = 0; i < options.Length; i++)
         {
             var seg = new SKRect(r.Left + i * w, r.Top, r.Left + (i + 1) * w, r.Bottom);
             float near = Clamp01(1 - Math.Abs(pos - i));
-            Text(Truncate(options[i], _textSemi, 11.5f * S, w - 8 * S), seg.MidX, Base(seg.MidY, 11.5f),
-                _textSemi, 11.5f * S, Lerp(Fg2, on, near), SKTextAlign.Center);
+            Text(Truncate(options[i], _textSemi, 12 * S, w - 8 * S), seg.MidX, Base(seg.MidY, 12),
+                near > 0.5f ? _textSemi : _text, 12 * S, Lerp(Fg2, Fg, near), SKTextAlign.Center);
             int idx = i;
-            AddRegion(seg, () => pick(idx), hover: i != selected);
+            AddRegion(seg, () => pick(idx), radius: 7 * S, hover: i != selected);
         }
     }
 
+    /// <summary>iOS switch: green when on, with a soft-shadowed white knob.</summary>
     private void Switch(float right, float cy, bool on, string key)
     {
-        float w = 42 * S, h = 25 * S;
+        float w = 44 * S, h = 26 * S;
         var r = new SKRect(right - w, cy - h / 2, right, cy + h / 2);
         float t = Anim(key, on ? 1 : 0, 16);
-        RoundRect(r, h / 2, Lerp(White(0.16f), Accent, t));
-        float kr = h / 2 - 2.5f * S;
+        RoundRect(r, h / 2, Lerp(new SKColor(120, 120, 128, 82), IosGreen, t));
+        float kr = h / 2 - 2 * S;
         float kx = r.Left + h / 2 + t * (w - h);
-        using (var sh = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 70), MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 1.5f * S) })
-            _c.DrawCircle(kx, cy + 1 * S, kr, sh);
+        Circle(kx, cy + 1 * S, kr, new SKColor(0, 0, 0, 50));
         Circle(kx, cy, kr, SKColors.White);
     }
 
-    private float Chip(float x, float y, float h, string label, bool active, Action onClick)
+    /// <summary>
+    /// Clock-app style round button: tinted fill with a thin concentric ring and
+    /// a label; shrinks slightly while pressed.
+    /// </summary>
+    private void RoundButton(float cx, float cy, float r, string label, SKColor tint, bool tinted, Action onClick)
     {
-        float w = Measure(label, _textSemi, 12 * S) + 24 * S;
-        var r = new SKRect(x, y, x + w, y + h);
-        RoundRect(r, h / 2, active ? Accent : White(0.1f));
-        Text(label, r.MidX, Base(r.MidY, 12), _textSemi, 12 * S, active ? OnColor(Accent) : Fg, SKTextAlign.Center);
-        AddRegion(r, onClick);
-        return w;
+        var hit = new SKRect(cx - r - 5 * S, cy - r - 5 * S, cx + r + 5 * S, cy + r + 5 * S);
+        bool pressed = Hot(hit) && _state.PointerDown;
+        float k = Anim($"rb:{(int)(cx / S)}", pressed ? 0.92f : 1f, 24);
+        float rr = r * k;
+        var fill = tinted ? tint.WithAlpha(60) : White(0.16f);
+        Circle(cx, cy, rr, fill);
+        using (var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.5f * S, Color = fill })
+            _c.DrawCircle(cx, cy, rr + 4 * S, ring);
+        Text(Truncate(label, _textSemi, 13 * S, rr * 1.8f), cx, Base(cy, 13), _textSemi, 13 * S * k,
+            tinted ? Lerp(tint, SKColors.White, 0.08f) : Fg, SKTextAlign.Center);
+        AddRegion(hit, onClick, radius: r + 5 * S);
     }
 
-    private void SquareBtn(SKRect r, string glyph, Action onClick)
+    /// <summary>Small circular stepper button.</summary>
+    private void MiniButton(float cx, float cy, string glyph, Action onClick)
     {
-        RoundRect(r, 9 * S, White(0.1f));
-        Icon(glyph, r.MidX, r.MidY, 11 * S, Fg);
-        AddRegion(r, onClick, radius: 9 * S);
+        float r = 11 * S;
+        Circle(cx, cy, r, White(0.12f));
+        Icon(glyph, cx, cy, 8.5f * S, Fg);
+        AddRegion(new SKRect(cx - r - 2 * S, cy - r - 2 * S, cx + r + 2 * S, cy + r + 2 * S), onClick, radius: r + 2 * S);
+    }
+
+    /// <summary>Borderless text button (iOS navigation-bar style).</summary>
+    private void TextButton(string label, float x, float cy, SKTypeface tf, SKColor color, SKTextAlign align, Action onClick)
+    {
+        float w = Measure(label, tf, 14 * S);
+        Text(label, x, Base(cy, 14), tf, 14 * S, color, align);
+        float left = align == SKTextAlign.Right ? x - w : align == SKTextAlign.Center ? x - w / 2 : x;
+        AddRegion(new SKRect(left - 8 * S, cy - 14 * S, left + w + 8 * S, cy + 14 * S), onClick, radius: 10 * S);
     }
 
     private void IconButton(string glyph, float cx, float cy, float size, float hitR, Action onClick)
     {
         Icon(glyph, cx, cy, size, Fg);
         AddRegion(new SKRect(cx - hitR, cy - hitR, cx + hitR, cy + hitR), onClick, radius: hitR);
-    }
-
-    private void Badge(string text, float x, float cy, SKColor color)
-    {
-        float w = Math.Max(20 * S, Measure(text, _textSemi, 11 * S) + 12 * S);
-        var r = new SKRect(x, cy - 10 * S, x + w, cy + 10 * S);
-        RoundRect(r, r.Height / 2, color.WithAlpha(50));
-        Text(text, r.MidX, Base(r.MidY, 11), _textSemi, 11 * S, color, SKTextAlign.Center);
     }
 
     private void MiniRing(float cx, float cy, float r, float progress, SKColor color)
