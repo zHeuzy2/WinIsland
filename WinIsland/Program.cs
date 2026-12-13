@@ -23,7 +23,14 @@ internal static class Program
             Snapshot.Run(args[1]);
             return;
         }
+
+        // One island per user session: a second launch (manual start on top of
+        // start-with-Windows, a double click…) exits instead of stacking another.
+        using var single = new Mutex(initiallyOwned: true, @"Local\WinIsland.SingleInstance", out bool isFirst);
+        if (!isFirst) return;
+
         new IslandApp().Run();
+        GC.KeepAlive(single);
     }
 }
 
@@ -376,6 +383,8 @@ internal sealed class IslandApp : IIslandActions
         ReleaseDC(IntPtr.Zero, screenDC);
 
         _surface = SKSurface.Create(new SKImageInfo(_pw, _ph, SKColorType.Bgra8888, SKAlphaType.Premul), _bits, _pw * 4);
+        _presentedOnce = false; // new DIB: next present must be a full update
+        _lastDirty = default;
 
         // Initialise springs to the compact size.
         var (cw, ch) = TargetSize();
@@ -468,28 +477,41 @@ internal sealed class IslandApp : IIslandActions
             anim |= _sh.Step(dt);
             anim |= _sExp.Step(dt);
 
-            bool alertActive = _state.GetActiveAlert() != null;
-            bool eqLive = _state.Media.IsPlaying && !expanded;
-            bool cameraLive = expanded && _state.View == ViewKind.Camera;
-            bool pinToastActive = _state.ToastActive;
-            bool live = anim || alertActive || expanded || eqLive || cameraLive || pinToastActive
-                || _renderer.IsAnimating;
+            // Vsync-rate frames only while something is actually moving. Static
+            // states (open panel, playing music, alerts) sleep until input, a
+            // service update, or the next moment the renderer asked to redraw.
+            bool live = anim || _renderer.IsAnimating || _drag != null;
 
             if (anim || _needsRender || live)
             {
                 _needsRender = false;
                 Render(now);
+                live |= _renderer.IsAnimating;
             }
 
             // Pace animation frames to the display's refresh: DwmFlush returns at
             // the next composition, so frames land exactly on vsync (60 Hz, or
-            // whatever the monitor runs at). Sleep(16) used to round up to ~31 ms
-            // on the default 15.6 ms timer, halving the frame rate.
+            // whatever the monitor runs at).
             if (live)
             {
                 if (DwmFlush() != 0) PreciseWait(sw, now, 1.0 / 60.0);
             }
-            else MsgWaitForMultipleObjects(0, IntPtr.Zero, false, INFINITE, QS_ALLINPUT);
+            else
+            {
+                double wake = _renderer.WakeIn;
+                double alertLeft = _state.AlertSecondsLeft();
+                if (alertLeft >= 0) wake = Math.Min(wake, alertLeft + 0.01);
+                if (_state.ToastExpiryTicks != 0)
+                {
+                    double toastLeft = (_state.ToastExpiryTicks - DateTime.UtcNow.Ticks) / 1e7;
+                    if (toastLeft > 0) wake = Math.Min(wake, toastLeft + 0.01);
+                }
+                if (_clickIdleSinceTicks != 0) wake = Math.Min(wake, 0.25); // auto-collapse countdown
+
+                uint timeout = double.IsInfinity(wake) ? INFINITE : (uint)Math.Clamp(wake * 1000, 1, 3_600_000);
+                if (MsgWaitForMultipleObjects(0, IntPtr.Zero, false, timeout, QS_ALLINPUT) == WAIT_TIMEOUT)
+                    _needsRender = true;
+            }
         }
     }
 
@@ -725,10 +747,27 @@ internal sealed class IslandApp : IIslandActions
         lock (_regions) { _regions.Clear(); _regions.AddRange(newRegions); }
 
         _surface.Canvas.Flush();
-        Present();
+
+        // Dirty area: the island plus room for its shadow, glow and shoulders,
+        // unioned with last frame's so the pixels it left behind get cleared.
+        float mx = 110 * _scale, mb = 80 * _scale;
+        var dirty = new SKRectI(
+            Math.Max(0, (int)(rect.Left - mx)), 0,
+            Math.Min(_pw, (int)Math.Ceiling(rect.Right + mx)), Math.Min(_ph, (int)Math.Ceiling(rect.Bottom + mb)));
+        var union = _lastDirty.IsEmpty ? dirty : SKRectI.Union(dirty, _lastDirty);
+        _lastDirty = dirty;
+        Present(union);
     }
 
-    private void Present()
+    private SKRectI _lastDirty;
+    private bool _presentedOnce;
+    private int _lastPresentX = int.MinValue, _lastPresentY = int.MinValue;
+
+    /// <summary>
+    /// Pushes the frame to the layered window. After the first full update,
+    /// only the dirty rectangle is copied, which is a fraction of the window.
+    /// </summary>
+    private unsafe void Present(SKRectI dirty)
     {
         var ptDst = new POINT { X = _winX, Y = _winY };
         var size = new SIZE { cx = _pw, cy = _ph };
@@ -739,7 +778,29 @@ internal sealed class IslandApp : IIslandActions
             SourceConstantAlpha = 255,
             AlphaFormat = AC_SRC_ALPHA,
         };
-        UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref ptDst, ref size, _memDC, ref ptSrc, 0, ref blend, ULW_ALPHA);
+
+        // Full update the first time and whenever the window moved.
+        bool full = !_presentedOnce || _winX != _lastPresentX || _winY != _lastPresentY;
+        var rc = new RECT { left = dirty.Left, top = dirty.Top, right = dirty.Right, bottom = dirty.Bottom };
+        var info = new UPDATELAYEREDWINDOWINFO
+        {
+            cbSize = (uint)sizeof(UPDATELAYEREDWINDOWINFO),
+            hdcDst = IntPtr.Zero,
+            pptDst = (IntPtr)(&ptDst),
+            psize = (IntPtr)(&size),
+            hdcSrc = _memDC,
+            pptSrc = (IntPtr)(&ptSrc),
+            crKey = 0,
+            pblend = (IntPtr)(&blend),
+            dwFlags = ULW_ALPHA,
+            prcDirty = full ? IntPtr.Zero : (IntPtr)(&rc),
+        };
+        if (!UpdateLayeredWindowIndirect(_hwnd, ref info))
+            UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref ptDst, ref size, _memDC, ref ptSrc, 0, ref blend, ULW_ALPHA);
+
+        _presentedOnce = true;
+        _lastPresentX = _winX;
+        _lastPresentY = _winY;
     }
 
     // ---- IIslandActions ----

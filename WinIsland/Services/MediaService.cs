@@ -27,19 +27,65 @@ public sealed class MediaService
 
     public void Start() => _ = LoopAsync();
 
+    // Woken by GSMTC events (track, play/pause, seek, session switch) so changes
+    // land immediately; the timeout is only a safety net.
+    private readonly SemaphoreSlim _wake = new(0, 1);
+    private GlobalSystemMediaTransportControlsSession? _watched;
+
+    private void Wake()
+    {
+        try { _wake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    private void OnSessionEvent<TArgs>(GlobalSystemMediaTransportControlsSession s, TArgs a) => Wake();
+
+    /// <summary>Moves the change subscriptions to the manager's current session.</summary>
+    private void Watch(GlobalSystemMediaTransportControlsSession? session)
+    {
+        if (ReferenceEquals(session, _watched)) return;
+        try
+        {
+            if (_watched != null)
+            {
+                _watched.MediaPropertiesChanged -= OnSessionEvent;
+                _watched.PlaybackInfoChanged -= OnSessionEvent;
+                _watched.TimelinePropertiesChanged -= OnSessionEvent;
+            }
+        }
+        catch { /* the old session may already be gone */ }
+
+        _watched = session;
+        try
+        {
+            if (session != null)
+            {
+                session.MediaPropertiesChanged += OnSessionEvent;
+                session.PlaybackInfoChanged += OnSessionEvent;
+                session.TimelinePropertiesChanged += OnSessionEvent;
+            }
+        }
+        catch { _watched = null; }
+    }
+
     private async Task LoopAsync()
     {
         try
         {
             _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            _manager.CurrentSessionChanged += (_, _) => Wake();
+            _manager.SessionsChanged += (_, _) => Wake();
         }
         catch { /* GSMTC unavailable */ }
 
         while (true)
         {
-            try { await PollAsync(); }
+            try
+            {
+                Watch(_manager?.GetCurrentSession());
+                await PollAsync();
+            }
             catch { /* keep polling */ }
-            await Task.Delay(700);
+            await _wake.WaitAsync(3000);
         }
     }
 

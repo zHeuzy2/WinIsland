@@ -105,6 +105,18 @@ public sealed class Renderer
     /// <summary>True while any eased value is still moving (the loop keeps rendering).</summary>
     public bool IsAnimating => _animating;
 
+    // Earliest moment (seconds from now) the renderer wants another frame even
+    // if nothing else changes: waveform ticks, progress bar, caret blink, clock.
+    private float _wakeIn = float.PositiveInfinity;
+
+    /// <summary>Seconds until the next frame is needed when not animating (infinity = never).</summary>
+    public float WakeIn => _wakeIn;
+
+    private void RequestWake(float seconds)
+    {
+        if (seconds < _wakeIn) _wakeIn = Math.Max(0.001f, seconds);
+    }
+
     public float MaxScroll(ViewKind v) => _maxScroll[(int)v];
 
     // ---- palette ----
@@ -161,6 +173,7 @@ public sealed class Renderer
         _regions = regions;
         S = scale;
         _animating = false;
+        _wakeIn = float.PositiveInfinity;
 
         canvas.Clear(SKColors.Transparent);
         UpdateTheme();
@@ -251,6 +264,13 @@ public sealed class Renderer
         canvas.Restore(); // pill clip
 
         DrawToast(rect);
+
+        // Baseline refresh for readouts that change on their own: the clock in
+        // the compact pill (next minute), live stats/countdowns when open.
+        if (e > 0.5f) RequestWake(1f);
+        else RequestWake(60f - DateTime.Now.Second - DateTime.Now.Millisecond / 1000f + 0.05f);
+        if (Layout.UpcomingEvent(_state) != null) RequestWake(30f);
+
         PruneAnimations();
     }
 
@@ -453,6 +473,13 @@ public sealed class Renderer
 
     // ---- whole-body cache ----
     private SKImage? _bodyImage;
+    private SKRect _bodyBlit;
+
+    private void BlitBody()
+    {
+        if (_bodyImage == null) return;
+        _c.DrawImage(_bodyImage, _bodyBlit, _bodyBlit);
+    }
     private string _bodyKey = "", _pendingBodyKey = "";
 
     /// <summary>
@@ -484,7 +511,7 @@ public sealed class Renderer
 
         if (key == _bodyKey && _bodyImage != null)
         {
-            _c.DrawImage(_bodyImage, 0, 0);
+            BlitBody();
             return;
         }
 
@@ -502,7 +529,13 @@ public sealed class Renderer
                 _bodyImage?.Dispose();
                 _bodyImage = surf.Snapshot();
                 _bodyKey = key;
-                _c.DrawImage(_bodyImage, 0, 0);
+                // Only the area around the island has pixels; copy just that.
+                var b = shape.Bounds;
+                var area = new SKRect(b.Left - 75 * S, b.Top, b.Right + 75 * S, b.Bottom + 75 * S);
+                _bodyBlit = SKRect.Intersect(area, new SKRect(0, 0, dev.Width, dev.Height));
+                if (_bodyBlit.IsEmpty) _bodyBlit = new SKRect(0, 0, dev.Width, dev.Height);
+                _bodyBlit = new SKRect(MathF.Floor(_bodyBlit.Left), MathF.Floor(_bodyBlit.Top), MathF.Ceiling(_bodyBlit.Right), MathF.Ceiling(_bodyBlit.Bottom));
+                BlitBody();
                 return;
             }
         }
@@ -683,7 +716,8 @@ public sealed class Renderer
         double cycle = (tw + gap) / speed;
         double t = (_time - _marqueeStart) % (cycle + pause);
         float off = t < pause ? 0 : (float)((t - pause) * speed);
-        _animating = true;
+        // Still during the pause at the start of each loop; smooth scroll after.
+        if (t < pause) RequestWake((float)(pause - t)); else _animating = true;
 
         var band = new SKRect(x0, baseline - size * 1.2f, x1, baseline + size * 0.5f);
         _c.SaveLayer(band, null);
@@ -720,7 +754,9 @@ public sealed class Renderer
             float wave = 0.5f + 0.5f * (0.6f * MathF.Sin(tm * (6.3f + i * 1.1f) + i * 2.1f)
                                        + 0.4f * MathF.Sin(tm * (9.7f - i * 0.8f) + i * 0.7f));
             float target = playing ? (0.3f + 0.7f * wave) * envelope[i] : 0f;
-            float v = Anim($"{key}.{i}", target, playing ? 24 : 9);
+            float v = AnimQuiet($"{key}.{i}", target, playing ? 24 : 9);
+            // Decorative motion at 30 fps (and while the bars settle after pausing).
+            if (playing || v > 0.005f) RequestWake(1 / 30f);
             float h = minH + (maxH - minH) * v;
             var br = new SKRect(x, midY - h / 2, x + bw, midY + h / 2);
             p.Shader = SKShader.CreateLinearGradient(new SKPoint(0, br.Top), new SKPoint(0, br.Bottom),
@@ -969,6 +1005,7 @@ public sealed class Renderer
         // ---- scrubber: thin bar that thickens under the cursor, no knob ----
         double dur = media.DurationSec;
         double elapsed = ComputeElapsed(media);
+        if (media.IsPlaying) RequestWake(0.25f); // progress bar + elapsed time
         bool seeking = _state.MediaSeeking || DateTime.UtcNow.Ticks < _state.MediaSeekStickyTicks;
         float prog = dur > 0 ? Clamp01((float)(elapsed / dur)) : 0f;
         if (seeking)
@@ -1406,7 +1443,8 @@ public sealed class Renderer
             using var cp = new SKPaint { IsAntialias = true, Color = Accent, StrokeWidth = 2 * S };
             _c.DrawLine(cx, y + rowH / 2 - 10 * S, cx, y + rowH / 2 + 10 * S, cp);
         }
-        _animating = true; // caret blink
+        // Caret blink: wake exactly at the next half-second flip.
+        RequestWake(0.5f - (float)(_time % 0.5));
 
         // ---- date / time ----
         y += rowH + 14 * S;
@@ -2042,7 +2080,11 @@ public sealed class Renderer
         if (_state.ToastExpiryTicks == 0) return;
         long remaining = _state.ToastExpiryTicks - DateTime.UtcNow.Ticks;
         if (remaining <= 0) return;
-        _animating = true;
+        // Animate the fades; just wake up for the fade-out during the hold.
+        float remMs0 = remaining / (float)TimeSpan.TicksPerMillisecond;
+        float elapsed0 = _state.ToastDurationMs - remMs0;
+        if (elapsed0 < 160f || remMs0 < 280f) _animating = true;
+        else RequestWake((remMs0 - 280f) / 1000f);
 
         float totalMs = _state.ToastDurationMs, fadeIn = 160f, fadeOut = 280f;
         float remMs = remaining / (float)TimeSpan.TicksPerMillisecond;
@@ -2264,6 +2306,18 @@ public sealed class Renderer
     // =====================================================================
 
     private float Anim(string key, float target, float speed = 16f) => AnimFrom(key, target, target, speed);
+
+    /// <summary>
+    /// Like <see cref="Anim"/> but doesn't demand vsync-rate frames: for
+    /// decorative motion (waveform) whose caller schedules its own wake-ups.
+    /// </summary>
+    private float AnimQuiet(string key, float target, float speed)
+    {
+        bool was = _animating;
+        float v = AnimFrom(key, target, target, speed);
+        _animating = was;
+        return v;
+    }
 
     /// <summary>Exponentially eases a named value toward <paramref name="target"/>.</summary>
     private float AnimFrom(string key, float target, float initial, float speed)

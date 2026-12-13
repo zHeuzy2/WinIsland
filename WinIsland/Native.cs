@@ -110,6 +110,7 @@ internal static class Native
 
     public const uint QS_ALLINPUT = 0x04FF;
     public const uint INFINITE = 0xFFFFFFFF;
+    public const uint WAIT_TIMEOUT = 0x00000102;
 
     // Custom message used by background services to wake the render loop.
     public const uint WM_APP_UPDATE = 0x8000 + 1; // WM_APP + 1
@@ -231,6 +232,25 @@ internal static class Native
         IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
         IntPtr hdcSrc, ref POINT pptSrc, uint crKey,
         ref BLENDFUNCTION pblend, int dwFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct UPDATELAYEREDWINDOWINFO
+    {
+        public uint cbSize;
+        public IntPtr hdcDst;
+        public IntPtr pptDst;   // POINT*
+        public IntPtr psize;    // SIZE*
+        public IntPtr hdcSrc;
+        public IntPtr pptSrc;   // POINT*
+        public uint crKey;
+        public IntPtr pblend;   // BLENDFUNCTION*
+        public uint dwFlags;
+        public IntPtr prcDirty; // RECT* (null = whole window)
+    }
+
+    /// <summary>Like UpdateLayeredWindow, but lets DWM copy only a dirty rectangle.</summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UpdateLayeredWindowIndirect(IntPtr hwnd, ref UPDATELAYEREDWINDOWINFO info);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetDC(IntPtr hWnd);

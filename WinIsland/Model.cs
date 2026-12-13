@@ -218,5 +218,15 @@ public sealed class AppState
         }
     }
 
+    /// <summary>Seconds until the active alert expires, or -1 when there is none.</summary>
+    public double AlertSecondsLeft()
+    {
+        lock (_alertLock)
+        {
+            if (_alert == null) return -1;
+            return Math.Max(0, (_alertExpiryTicks - DateTime.UtcNow.Ticks) / 1e7);
+        }
+    }
+
     public bool ExpandedRequested => Hovered || Pinned || Composer.Active;
 }
