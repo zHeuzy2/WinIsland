@@ -13,7 +13,7 @@
     <SelfContained>false</SelfContained>
     <ApplicationIcon>logo.ico</ApplicationIcon>
     <!-- Local builds; the release workflow overrides it from the git tag. -->
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
