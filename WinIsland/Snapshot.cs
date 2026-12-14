@@ -110,7 +110,7 @@ internal static class Snapshot
         }
 
         foreach (var v in new[] { ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-                     ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Settings, ViewKind.Camera })
+                     ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Notifications, ViewKind.Settings, ViewKind.Camera })
         {
             state.View = v;
             Shot("expanded-" + v.ToString().ToLowerInvariant(), true);
@@ -465,6 +465,12 @@ internal static class Snapshot
         s.Clipboard.Add("Reunião remarcada para quinta às 15h, confirma por favor?");
         s.Clipboard.Add("ana.souza@example.com");
         s.Clipboard.Add("const total = items.reduce((acc, x) => acc + x.price, 0);");
+
+        s.Notifications = new NotificationHistory(() => { }, canPersist: false);
+        s.Notifications.Add("Outlook", "", "Planejamento da sprint", "Amanhã às 10:00 · Sala 3");
+        s.Notifications.Add("Discord", "", "#geral", "Pedro: alguém vai jogar hoje à noite?");
+        s.Notifications.Add("Discord", "", "\u2068aham\u2069 (\u2068#chat\u2069, \u2068Geral\u2069)", "ja");
+        s.Notifications.Add("WhatsApp", "", "Ana Souza", "Bora almoçar hoje? Tô saindo agora");
         return s;
     }
 
@@ -508,6 +514,10 @@ internal static class Snapshot
         public void CopyClip(int index) { }
         public void RemoveClip(int index) { }
         public void ClearClips() { }
+        public void OpenNotification(NotifEntry entry) { }
+        public void RemoveNotification(NotifEntry entry) { }
+        public void ClearNotifications() { }
+        public void SetNotificationsPersist(bool enabled) { }
         public void PasteCalendarUrl() { }
         public void DisconnectCalendar() { }
         public void SetCalendarReminders(bool enabled) { }

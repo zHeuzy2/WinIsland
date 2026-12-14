@@ -118,6 +118,9 @@ public sealed class AppSettings
     /// <summary>Persist the clipboard history to disk (off = memory only).</summary>
     public bool ClipboardPersist { get; set; } = false;
 
+    /// <summary>Persist the notification history (DPAPI-encrypted) across launches.</summary>
+    public bool NotificationsPersist { get; set; } = true;
+
     /// <summary>Secret iCal (.ics) address of the user's calendar. Empty = not configured.</summary>
     public string CalendarUrl { get; set; } = "";
 
@@ -131,7 +134,7 @@ public sealed class AppSettings
     public int SettingsVersion { get; set; }
 
     [JsonIgnore]
-    public const int CurrentVersion = 5;
+    public const int CurrentVersion = 6;
 
     /// <summary>
     /// Which toggleable tabs show in the nav, in display order. Settings is
@@ -141,7 +144,7 @@ public sealed class AppSettings
     public List<ViewKind> EnabledTabs { get; set; } = new()
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Notifications, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
     };
 
     /// <summary>Checklist items shown in the Tasks tab.</summary>
@@ -164,7 +167,7 @@ public sealed class AppSettings
     public static readonly ViewKind[] ToggleableTabs =
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Notifications, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
     };
 
     [JsonIgnore]
@@ -240,6 +243,11 @@ public sealed class AppSettings
             AiApiUrl = AiApiModel = AiApiKey = AiClaudeModel = AiCodexModel = AiApiRouteUrl = AiApiRouteBase = "";
             AiApiRouteAnthropic = AiApiRouteBearer = false;
         }
+        if (SettingsVersion < 6)
+        {
+            // v6 added the notification history tab.
+            if (!EnabledTabs.Contains(ViewKind.Notifications)) EnabledTabs.Add(ViewKind.Notifications);
+        }
         EnabledTabs.Sort((x, y) =>
             Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
         SettingsVersion = CurrentVersion;
@@ -281,6 +289,13 @@ public static class Loc
         ["tab.agenda"] = "Agenda",
         ["tab.monitor"] = "Sistema",
         ["tab.clipboard"] = "Copiados",
+        ["tab.notifications"] = "Notificações",
+        ["notif.empty"] = "As notificações que aparecerem na ilha ficam aqui",
+        ["notif.denied"] = "O Windows não liberou o acesso às notificações",
+        ["section.notifications"] = "Notificações",
+        ["settings.notifpersist"] = "Salvar histórico no disco",
+        ["footer.notifications"] = "O histórico fica criptografado para a sua conta do Windows. Desligar apaga o arquivo. Clique numa notificação para abrir o app.",
+        ["footer.tabs"] = "Desligue as abas que você não usa para a barra ficar mais limpa. Ajustes sempre aparece.",
         ["tab.tray"] = "Bandeja",
         ["tab.assistant"] = "Assistente",
         ["ai.hello"] = "Como posso ajudar?",
@@ -571,6 +586,13 @@ public static class Loc
         ["tab.agenda"] = "Agenda",
         ["tab.monitor"] = "System",
         ["tab.clipboard"] = "Clipboard",
+        ["tab.notifications"] = "Notifications",
+        ["notif.empty"] = "Notifications shown on the island stay here",
+        ["notif.denied"] = "Windows didn't allow access to notifications",
+        ["section.notifications"] = "Notifications",
+        ["settings.notifpersist"] = "Save history to disk",
+        ["footer.notifications"] = "The history is encrypted for your Windows account. Turning this off deletes the file. Click a notification to open its app.",
+        ["footer.tabs"] = "Turn off the tabs you don't use to keep the bar clean. Settings is always shown.",
         ["tab.tray"] = "Tray",
         ["tab.assistant"] = "Assistant",
         ["ai.hello"] = "How can I help?",

@@ -39,6 +39,7 @@ public static class Layout
             ViewKind.Agenda => (ExpandedW, 312),
             ViewKind.Monitor => (ExpandedW, 232),
             ViewKind.Clipboard => (ExpandedW, 312),
+            ViewKind.Notifications => (ExpandedW, 312),
             ViewKind.Tray => (ExpandedW, 300),
             ViewKind.Settings => (ExpandedW, 420),
             ViewKind.Assistant => AssistantCompact(s) ? (AssistantW, NavH + AssistantBarBody(s)) : (AssistantW, AssistantH),
@@ -133,7 +134,7 @@ public static class Layout
     }
 
     public static bool IsScrollable(ViewKind v) =>
-        v is ViewKind.Settings or ViewKind.Tasks or ViewKind.Agenda or ViewKind.Clipboard or ViewKind.Tray or ViewKind.Assistant;
+        v is ViewKind.Settings or ViewKind.Tasks or ViewKind.Agenda or ViewKind.Clipboard or ViewKind.Notifications or ViewKind.Tray or ViewKind.Assistant;
 
     /// <summary>
     /// The compact pill shows the sung line instead of the title. Needs lyrics

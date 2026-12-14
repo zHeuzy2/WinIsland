@@ -101,6 +101,8 @@ internal sealed class IslandApp : IIslandActions
     // Auto-collapse a click-expanded panel after a few idle seconds. The timer
     // is paused while the cursor is over the panel; 0 means "not armed".
     private long _clickIdleSinceTicks;
+    // A notification was clicked open: keep the island compact until the pointer leaves.
+    private volatile bool _heldByClick;
     private const long ClickIdleTicks = 5000 * TimeSpan.TicksPerMillisecond;
     private volatile bool _needsRender = true;
     private float _pillL, _pillT, _pillR, _pillB;
@@ -220,6 +222,8 @@ internal sealed class IslandApp : IIslandActions
         });
         _dropTarget = new IslandDropTarget(_hwnd, OnDropEnter, OnDropOver, OnDropLeave, OnDrop);        DragDropNative.RegisterDragDrop(_hwnd, _dropTarget);
         _state.Clipboard.SetPersist(_state.Settings.ClipboardPersist);
+        _state.Notifications = new NotificationHistory(notify);
+        _state.Notifications.SetPersist(_state.Settings.NotificationsPersist);
 
         BuildSurface();
         ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
@@ -632,6 +636,13 @@ internal sealed class IslandApp : IIslandActions
                 _needsRender = true;
             }
 
+            // The clickable alert that held a hover expired: hovering opens the island again.
+            if (_state.HoverHeld && !_heldByClick && _state.GetActiveAlert()?.OnClick == null)
+            {
+                _state.HoverHeld = false;
+                _needsRender = true;
+            }
+
             var (tw, th) = TargetSize();
             _sw.Target = tw; _sh.Target = th;
             _sTop.Target = TargetTop();
@@ -782,6 +793,11 @@ internal sealed class IslandApp : IIslandActions
                 // affordance in Click mode.
                 if (!_state.Hovered)
                 {
+                    // Arriving over a notification that opens its app: hold the
+                    // alert so it can be clicked instead of opening the island.
+                    _state.HoverHeld = _state.Settings.ExpandMode == ExpandMode.Hover
+                        && !_state.IsExpanded(ExpandMode.Hover)
+                        && _state.GetActiveAlert()?.OnClick != null;
                     _state.Hovered = true;
                     var tme = new TRACKMOUSEEVENT
                     {
@@ -805,7 +821,8 @@ internal sealed class IslandApp : IIslandActions
                         foreach (var r in _regions)
                             if (r.Rect.Contains(px, py)) { overRegion = true; break; }
                 }
-                else overRegion = _state.Settings.ExpandMode == ExpandMode.Click;
+                else overRegion = _state.Settings.ExpandMode == ExpandMode.Click
+                    || _state.GetActiveAlert()?.OnClick != null;
                 SetCursor(LoadCursor(IntPtr.Zero, overRegion ? IDC_HAND : IDC_ARROW));
                 return new IntPtr(1);
             }
@@ -814,6 +831,8 @@ internal sealed class IslandApp : IIslandActions
                 // Don't collapse the island mid-drag.
                 if (_drag != null) return IntPtr.Zero;
                 _state.Hovered = false;
+                _state.HoverHeld = false;
+                _heldByClick = false;
                 _state.PointerInside = false;
                 _state.PointerDown = false;
                 _needsRender = true;
@@ -853,6 +872,21 @@ internal sealed class IslandApp : IIslandActions
                 float lx = LoWord(lParam);
                 float ly = HiWord(lParam);
                 _state.PointerDown = true;
+
+                // A notification on the collapsed pill: open the app that sent it.
+                if (!_state.IsExpanded(_state.Settings.ExpandMode)
+                    && _state.GetActiveAlert() is { OnClick: { } openAlert } clicked)
+                {
+                    _state.ClearAlert(clicked);
+                    if (_state.Settings.ExpandMode == ExpandMode.Hover)
+                    {
+                        _state.HoverHeld = true;
+                        _heldByClick = true;
+                    }
+                    try { openAlert(); } catch (Exception ex) { ErrorLog.Write("alert click", ex); }
+                    _needsRender = true;
+                    return IntPtr.Zero;
+                }
 
                 // Click mode: clicking the collapsed pill expands it. (This message
                 // only arrives when the cursor is over the pill, via WM_NCHITTEST.)
@@ -1214,6 +1248,11 @@ internal sealed class IslandApp : IIslandActions
             Image = _testIcon,
             AppIcon = _testIcon != null,
         }, 5000);
+        if (_state.Settings.EnabledTabs.Contains(ViewKind.Notifications) && _state.Notifications is { } hist)
+        {
+            hist.PutIcon(NotificationHistory.IconKey("", "WinIsland"), _testIcon);
+            hist.Add("WinIsland", "", Loc.T("test.title"), Loc.T("test.subtitle"));
+        }
         _needsRender = true;
     }
 
@@ -1640,6 +1679,40 @@ internal sealed class IslandApp : IIslandActions
 
     public void RemoveClip(int index) { _state.Clipboard.Remove(index); _needsRender = true; }
     public void ClearClips() { _state.Clipboard.Clear(); _state.Scroll[(int)ViewKind.Clipboard] = 0; _needsRender = true; }
+
+    // ---- notification history ----
+
+    public void OpenNotification(NotifEntry entry)
+    {
+        if (entry.Aumid.Length == 0) return;
+        AppLauncher.Activate(entry.Aumid);
+        // Get out of the way of the app coming forward.
+        _state.ClickExpanded = false;
+        if (_state.Settings.ExpandMode == ExpandMode.Hover)
+        {
+            _state.HoverHeld = true;
+            _heldByClick = true;
+        }
+        UpdateCamera();
+        _needsRender = true;
+    }
+
+    public void RemoveNotification(NotifEntry entry) { _state.Notifications?.Remove(entry); _needsRender = true; }
+
+    public void ClearNotifications()
+    {
+        _state.Notifications?.Clear();
+        _state.Scroll[(int)ViewKind.Notifications] = 0;
+        _needsRender = true;
+    }
+
+    public void SetNotificationsPersist(bool enabled)
+    {
+        _state.Settings.NotificationsPersist = enabled;
+        _state.Settings.Save();
+        _state.Notifications?.SetPersist(enabled);
+        _needsRender = true;
+    }
 
     public void PasteCalendarUrl()
     {

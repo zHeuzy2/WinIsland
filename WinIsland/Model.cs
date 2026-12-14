@@ -2,7 +2,7 @@ using SkiaSharp;
 
 namespace WinIsland;
 
-public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Tray, Settings, Assistant }
+public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Tray, Settings, Assistant, Notifications }
 
 public sealed class MediaSnapshot
 {
@@ -208,6 +208,8 @@ public sealed class AlertInfo
     public bool AppIcon;
     /// <summary>When set (0..1), a progress bar replaces the subtitle line.</summary>
     public float? Progress;
+    /// <summary>Clicking the alert runs this (e.g. opens the app that sent a notification) and dismisses it.</summary>
+    public Action? OnClick;
 }
 
 /// <summary>
@@ -265,6 +267,9 @@ public sealed class AppState
     public volatile bool Hovered;
     public volatile bool Pinned;
     public volatile bool ClickExpanded; // used when ExpandMode == Click
+    // Hover mode: the pointer arrived over a clickable alert, so hovering keeps
+    // the alert up instead of opening the island (until the pointer leaves).
+    public volatile bool HoverHeld;
 
     // A window (maximized, full screen) sits under the closed island, so it
     // shrinks to a thin bar. PeekUntilTicks briefly shows it at full size
@@ -348,7 +353,7 @@ public sealed class AppState
     /// configured expand mode (hover vs click), pin state and the composer.
     /// </summary>
     public bool IsExpanded(ExpandMode mode) =>
-        (mode == ExpandMode.Hover ? Hovered : ClickExpanded) || Pinned || Composer.Active || DropHover || Incoming != null || (FocusId != null && DateTime.UtcNow.Ticks < Interlocked.Read(ref FocusHoldUntil));
+        (mode == ExpandMode.Hover ? Hovered && !HoverHeld : ClickExpanded) || Pinned || Composer.Active || DropHover || Incoming != null || (FocusId != null && DateTime.UtcNow.Ticks < Interlocked.Read(ref FocusHoldUntil));
 
     // File tray (UI thread). DropHover is set while files are dragged over the
     // island; DropX/DropY is the cursor in window-local physical pixels.
@@ -365,6 +370,11 @@ public sealed class AppState
 
     // Clipboard history (UI thread only).
     public readonly Services.ClipboardHistory Clipboard = new();
+
+    // Notification history (thread-safe; created at startup with a repaint callback).
+    public Services.NotificationHistory? Notifications;
+    // Windows refused notification access, so nothing reaches the island or the history.
+    public volatile bool NotifDenied;
 
     // Media seek interaction (driven on the UI thread). While the user is
     // dragging/clicking the progress bar, the bar follows the cursor instead of
@@ -406,6 +416,13 @@ public sealed class AppState
             _alert = alert;
             _alertExpiryTicks = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(durationMs).Ticks;
         }
+    }
+
+    /// <summary>Removes the alert if it's still the one showing.</summary>
+    public void ClearAlert(AlertInfo alert)
+    {
+        lock (_alertLock)
+            if (ReferenceEquals(_alert, alert)) _alert = null;
     }
 
     public AlertInfo? GetActiveAlert()

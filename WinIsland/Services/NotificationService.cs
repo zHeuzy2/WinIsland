@@ -17,9 +17,6 @@ public sealed class NotificationService
     private readonly HashSet<uint> _seen = new();
     private bool _primed;
 
-    // App icon per AppUserModelId (null = the app has no logo; use a monogram).
-    private readonly Dictionary<string, SKImage?> _icons = new(StringComparer.OrdinalIgnoreCase);
-
     public NotificationService(AppState state, Action notify)
     {
         _state = state;
@@ -36,9 +33,13 @@ public sealed class NotificationService
             listener = UserNotificationListener.Current;
             var status = await listener.RequestAccessAsync();
             if (status != UserNotificationListenerAccessStatus.Allowed)
+            {
+                _state.NotifDenied = true;
+                _notify();
                 return; // graceful fallback: music/timer alerts still work
+            }
         }
-        catch { return; }
+        catch { _state.NotifDenied = true; return; }
 
         while (true)
         {
@@ -61,7 +62,7 @@ public sealed class NotificationService
             if (!_primed || _seen.Contains(id)) continue;
 
             string app = "", aumid = "";
-            try { app = un.AppInfo?.DisplayInfo?.DisplayName ?? ""; } catch { }
+            try { app = Renderer.StripInvisible(un.AppInfo?.DisplayInfo?.DisplayName ?? ""); } catch { }
             try { aumid = un.AppInfo?.AppUserModelId ?? ""; } catch { }
 
             string title = "", body = "";
@@ -71,22 +72,27 @@ public sealed class NotificationService
                 if (binding != null)
                 {
                     var texts = binding.GetTextElements();
-                    if (texts.Count > 0) title = texts[0].Text ?? "";
+                    if (texts.Count > 0) title = Renderer.StripInvisible(texts[0].Text ?? "");
                     if (texts.Count > 1)
-                        body = string.Join(" ", texts.Skip(1).Select(t => t.Text));
+                        body = Renderer.StripInvisible(string.Join(" ", texts.Skip(1).Select(t => t.Text)));
                 }
             }
             catch { }
 
             var icon = await IconAsync(un, aumid, app);
+            string shownTitle = string.IsNullOrEmpty(title) ? (string.IsNullOrEmpty(app) ? "Notificação" : app) : title;
+            string shownBody = string.IsNullOrEmpty(body) ? app : body;
+            if (_state.Settings.EnabledTabs.Contains(ViewKind.Notifications))
+                _state.Notifications?.Add(app, aumid, shownTitle, body);
             _state.SetAlert(new AlertInfo
             {
                 Icon = "\uEA8F",
-                Title = string.IsNullOrEmpty(title) ? (string.IsNullOrEmpty(app) ? "Notificação" : app) : title,
-                Subtitle = string.IsNullOrEmpty(body) ? app : body,
+                Title = shownTitle,
+                Subtitle = shownBody,
                 Accent = (icon != null ? MediaService.ExtractVividColor(icon) : null) ?? new SKColor(10, 132, 255),
                 Image = icon,
                 AppIcon = icon != null,
+                OnClick = aumid.Length > 0 ? () => AppLauncher.Activate(aumid) : null,
             }, 5000);
             _notify();
         }
@@ -99,8 +105,9 @@ public sealed class NotificationService
     /// <summary>The app's logo from its registration, or a letter monogram when it has none.</summary>
     private async Task<SKImage?> IconAsync(UserNotification un, string aumid, string app)
     {
-        string key = aumid.Length > 0 ? aumid : app;
-        if (_icons.TryGetValue(key, out var cached)) return cached ?? Monogram(app);
+        string key = NotificationHistory.IconKey(aumid, app);
+        var cache = _state.Notifications;
+        if (cache != null && cache.TryGetIcon(key, out var cached)) return cached ?? Monogram(app);
 
         // The shell renders the same icon Start shows, for packaged and classic apps
         // alike; WinRT's logo is the fallback (it's empty for classic desktop apps).
@@ -114,8 +121,7 @@ public sealed class NotificationService
             }
             catch { img = null; }
         }
-        if (_icons.Count > 64) _icons.Clear();
-        _icons[key] = img;
+        cache?.PutIcon(key, img);
         return img ?? Monogram(app);
     }
 
@@ -137,10 +143,10 @@ public sealed class NotificationService
         new(191, 90, 242), new(64, 200, 224), new(94, 92, 230), new(255, 69, 58),
     };
 
-    private readonly Dictionary<string, SKImage> _monograms = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SKImage> _monograms = new();
 
-    /// <summary>First letter of the app name on a colored rounded square (iOS-style fallback).</summary>
-    private SKImage? Monogram(string app)
+    /// <summary>First letter of the app name on a colored rounded square (iOS-style fallback). Thread-safe.</summary>
+    internal static SKImage? Monogram(string app)
     {
         string name = string.IsNullOrWhiteSpace(app) ? "?" : app.Trim();
         if (_monograms.TryGetValue(name, out var m)) return m;

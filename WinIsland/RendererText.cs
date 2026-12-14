@@ -7,10 +7,32 @@ namespace WinIsland;
 /// emoji), so text in those scripts drew as empty boxes. Strings the primary
 /// typeface can't fully render are split into runs, each drawn with a font
 /// that has its characters (Malgun Gothic, Yu Gothic, Microsoft YaHei,
-/// Segoe UI Emojiâ€¦), picked by the system font manager.
+/// Segoe UI Emoji...), picked by the system font manager.
 /// </summary>
 public sealed partial class Renderer
 {
+    /// <summary>
+    /// Removes invisible formatting characters that Skia would draw as boxes:
+    /// bidi isolates and marks (Discord wraps names in U+2068/U+2069), zero-width
+    /// space, word joiner, BOM, soft hyphen. Zero-width (non-)joiners stay, since
+    /// emoji sequences and some scripts need them; so do the tag characters of
+    /// flag emoji (outside the BMP, never touched here).
+    /// </summary>
+    internal static string StripInvisible(string s)
+    {
+        int i = 0;
+        for (; i < s.Length; i++) if (IsInvisible(s[i])) break;
+        if (i == s.Length) return s; // common case: nothing to remove, no allocation
+        var sb = new System.Text.StringBuilder(s.Length);
+        sb.Append(s, 0, i);
+        for (; i < s.Length; i++) if (!IsInvisible(s[i])) sb.Append(s[i]);
+        return sb.ToString();
+    }
+
+    private static bool IsInvisible(char c) =>
+        c > 0x7E && c != '\u200C' && c != '\u200D'
+        && !char.IsSurrogate(c)
+        && char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format;
     private readonly Dictionary<(SKTypeface, int, bool), SKTypeface> _fallbacks = new();
     private readonly Dictionary<(string, SKTypeface), List<(string, SKTypeface)>?> _runCache = new();
 

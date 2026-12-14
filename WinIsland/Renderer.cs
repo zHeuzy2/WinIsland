@@ -63,6 +63,10 @@ public interface IIslandActions
     void CopyClip(int index);
     void RemoveClip(int index);
     void ClearClips();
+    void OpenNotification(NotifEntry entry);
+    void RemoveNotification(NotifEntry entry);
+    void ClearNotifications();
+    void SetNotificationsPersist(bool enabled);
     void PasteCalendarUrl();
     void DisconnectCalendar();
     void SetCalendarReminders(bool enabled);
@@ -338,6 +342,7 @@ public sealed partial class Renderer
             case ViewKind.Agenda: DrawAgenda(b); break;
             case ViewKind.Monitor: DrawMonitor(b); break;
             case ViewKind.Clipboard: DrawClipboard(b); break;
+            case ViewKind.Notifications: DrawNotifications(b); break;
             case ViewKind.Tray: DrawTray(b); break;
             case ViewKind.Settings: DrawSettings(b); break;
             case ViewKind.Assistant: DrawAssistant(b); break;
@@ -1117,6 +1122,7 @@ public sealed partial class Renderer
         ViewKind.Agenda => "\uE787",
         ViewKind.Monitor => "\uE7F4",
         ViewKind.Clipboard => "\uE77F",
+        ViewKind.Notifications => "\uEA8F",
         ViewKind.Tray => "\uE7B8",
         ViewKind.Settings => "\uE713",
         ViewKind.Assistant => RobotGlyph,
@@ -2084,6 +2090,90 @@ public sealed partial class Renderer
     }
 
     // =====================================================================
+    // Notification history
+    // =====================================================================
+
+    private void DrawNotifications(SKRect b)
+    {
+        float padX = 20 * S;
+        var hist = _state.Notifications;
+        var items = hist?.Items ?? Array.Empty<NotifEntry>();
+
+        float headY = b.Top + 30 * S;
+        Text(Loc.T("tab.notifications"), b.Left + padX, headY, _display, 17 * S, Fg);
+        float tw = Measure(Loc.T("tab.notifications"), _display, 17 * S);
+        string mode = Loc.T(_state.Settings.NotificationsPersist ? "clip.disk" : "clip.memory");
+        Text(mode, b.Left + padX + tw + 10 * S, headY, _text, 11 * S, Fg3);
+
+        if (items.Length > 0)
+        {
+            string clr = Loc.T("clip.clear");
+            float cw = Measure(clr, _textSemi, 12 * S) + 22 * S;
+            var btn = new SKRect(b.Right - padX - cw, headY - 18 * S, b.Right - padX, headY + 6 * S);
+            RoundRect(btn, btn.Height / 2, White(0.08f));
+            Text(clr, btn.MidX, Base(btn.MidY, 12), _textSemi, 12 * S, Fg, SKTextAlign.Center);
+            AddRegion(btn, () => _act.ClearNotifications());
+        }
+
+        var list = new SKRect(b.Left, headY + 12 * S, b.Right, b.Bottom);
+        if (items.Length == 0)
+        {
+            Icon("\uEA8F", b.MidX, list.Top + 46 * S, 26 * S, Fg3);
+            Text(Loc.T(_state.NotifDenied ? "notif.denied" : "notif.empty"), b.MidX, list.Top + 84 * S, _text, 12.5f * S, Fg2, SKTextAlign.Center);
+            return;
+        }
+
+        float rowH = 56 * S;
+        float scroll = BeginScroll(ViewKind.Notifications, list, items.Length * rowH + 8 * S);
+        float y = list.Top - scroll;
+
+        for (int i = 0; i < items.Length; i++, y += rowH)
+        {
+            if (y + rowH < list.Top || y > list.Bottom) continue;
+            var item = items[i];
+            var row = new SKRect(b.Left + 10 * S, y + 2 * S, b.Right - 10 * S, y + rowH - 2 * S);
+
+            AddRegion(new SKRect(row.Left, row.Top, row.Right - 36 * S, row.Bottom), () => _act.OpenNotification(item), radius: 12 * S);
+
+            // App icon on a faint tile, like the live alert.
+            float box = 34 * S;
+            var ir = new SKRect(row.Left + 8 * S, row.MidY - box / 2, row.Left + 8 * S + box, row.MidY + box / 2);
+            RoundRect(ir, 10 * S, White(0.07f));
+            if (hist!.Icon(item) is { } img)
+            {
+                var inner = SKRect.Inflate(ir, -5 * S, -5 * S);
+                using var p = new SKPaint { FilterQuality = SKFilterQuality.High, IsAntialias = true };
+                float sc = Math.Min(inner.Width / img.Width, inner.Height / img.Height);
+                float w = img.Width * sc, h = img.Height * sc;
+                _c.DrawImage(img, new SKRect(inner.MidX - w / 2, inner.MidY - h / 2, inner.MidX + w / 2, inner.MidY + h / 2), p);
+            }
+            else Icon("\uEA8F", ir.MidX, ir.MidY, 14 * S, Fg2);
+
+            float tx = ir.Right + 12 * S;
+            float removeX = row.Right - 16 * S;
+            float show = Anim("notif.x." + i, Hot(row) ? 1 : 0, 14);
+            string ago = Ago(item.At);
+            float agoW = Measure(ago, _text, 10.5f * S);
+            float agoRight = row.Right - 10 * S;
+            Text(ago, agoRight, row.MidY - 7 * S, _text, 10.5f * S, Fade(Fg3, 1 - show), SKTextAlign.Right);
+
+            float maxTitle = agoRight - agoW - 10 * S - tx;
+            Text(Truncate(OneLine(item.Title), _textSemi, 13 * S, maxTitle), tx, row.MidY - 5 * S, _textSemi, 13 * S, Fg);
+            string sub = item.Body.Length > 0 ? OneLine(item.Body) : item.App;
+            float maxSub = removeX - 18 * S - tx;
+            Text(Truncate(sub, _text, 11.5f * S, maxSub), tx, row.MidY + 12 * S, _text, 11.5f * S, Fg2);
+
+            if (show > 0.01f) Icon("\uE711", removeX, row.MidY + 4 * S, 10.5f * S, White(0.6f * show));
+            AddRegion(new SKRect(removeX - 13 * S, row.MidY - 13 * S, removeX + 13 * S, row.MidY + 17 * S),
+                () => _act.RemoveNotification(item), radius: 13 * S);
+
+            if (i < items.Length - 1) Hline(tx, row.Right - 10 * S, y + rowH);
+        }
+
+        EndScroll(ViewKind.Notifications, list);
+    }
+
+    // =====================================================================
     // Settings (iOS Settings style)
     // =====================================================================
 
@@ -2122,6 +2212,18 @@ public sealed partial class Renderer
             Array.IndexOf(sides, st.Position), i => _act.SetPosition(sides[i]), "seg.pos", "\uE8E3", IosIndigo);
         y += rowH;
         y = Footer(Loc.T("footer.style"), y, b);
+
+        // ---- Tabs (near the top: it's what people look for to tidy the bar) ----
+        y = SectionHeader(Loc.T("section.tabs"), y, b);
+        var tabs = AppSettings.ToggleableTabs;
+        card = Card(y, rowH * tabs.Length, b);
+        for (int i = 0; i < tabs.Length; i++)
+        {
+            var t = tabs[i];
+            SwitchRow(card, y, TabLabel(t), st.EnabledTabs.Contains(t), () => _act.ToggleTab(t), "sw.tab." + t, TabIcon(t), TabColor(t));
+            y = i < tabs.Length - 1 ? NextRow(card, y) : y + rowH;
+        }
+        y = Footer(Loc.T("footer.tabs"), y, b);
 
         // ---- Behavior ----
         y = SectionHeader(Loc.T("section.behavior"), y, b);
@@ -2201,18 +2303,6 @@ public sealed partial class Renderer
         }
         y = Footer(Loc.T("footer.phone"), y, b);
 
-        // ---- Tabs ----
-        y = SectionHeader(Loc.T("section.tabs"), y, b);
-        var tabs = AppSettings.ToggleableTabs;
-        card = Card(y, rowH * tabs.Length, b);
-        for (int i = 0; i < tabs.Length; i++)
-        {
-            var t = tabs[i];
-            SwitchRow(card, y, TabLabel(t), st.EnabledTabs.Contains(t), () => _act.ToggleTab(t), "sw.tab." + t, TabIcon(t), TabColor(t));
-            y = i < tabs.Length - 1 ? NextRow(card, y) : y + rowH;
-        }
-        y += 22 * S;
-
         // ---- Alerts ----
         y = SectionHeader(Loc.T("section.alerts"), y, b);
         var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection, AlertKind.Mic, AlertKind.Download };
@@ -2267,10 +2357,15 @@ public sealed partial class Renderer
         y += rowH;
         y = Footer(Loc.T("footer.clipboard"), y, b);
 
-        // ---- Test ----
-        card = Card(y, rowH, b);
-        ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), icon: "\uEA8F", tile: IosRed);
-        y += rowH + 22 * S;
+        // ---- Notifications ----
+        y = SectionHeader(Loc.T("section.notifications"), y, b);
+        card = Card(y, rowH * 2, b);
+        SwitchRow(card, y, Loc.T("settings.notifpersist"), st.NotificationsPersist,
+            () => _act.SetNotificationsPersist(!st.NotificationsPersist), "sw.notifpersist", "\uEA8F", IosRed);
+        y = NextRow(card, y);
+        ButtonRow(card, y, Loc.T("settings.testnotif"), Accent, () => _act.TestNotification(), icon: "\uEA8F", tile: IosOrange);
+        y += rowH;
+        y = Footer(Loc.T("footer.notifications"), y, b);
 
         // ---- Updates ----
         y = SectionHeader(Loc.T("section.updates"), y, b);
@@ -2326,6 +2421,7 @@ public sealed partial class Renderer
         ViewKind.Agenda => IosRed,
         ViewKind.Monitor => IosGreen,
         ViewKind.Clipboard => IosIndigo,
+        ViewKind.Notifications => IosRed,
         ViewKind.Tray => IosTeal,
         ViewKind.Camera => IosGray,
         ViewKind.Assistant => IosPurple,
@@ -2779,6 +2875,7 @@ public sealed partial class Renderer
         SKTextAlign align = SKTextAlign.Left)
     {
         if (color.Alpha == 0 || string.IsNullOrEmpty(s)) return;
+        s = StripInvisible(s);
         _tp.Color = color;
         _tp.TextSize = size;
         var runs = Runs(s, tf);
@@ -2822,6 +2919,7 @@ public sealed partial class Renderer
 
     private float Measure(string s, SKTypeface tf, float size)
     {
+        s = StripInvisible(s);
         var key = (s, tf, size);
         if (_measureCache.TryGetValue(key, out float w)) return w;
         _mp.TextSize = size;
