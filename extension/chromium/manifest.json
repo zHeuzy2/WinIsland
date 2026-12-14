@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "WinIsland Downloads",
+  "version": "1.0.0",
+  "description": "Shows your browser downloads, with exact progress, on the WinIsland dynamic island.",
+  "permissions": ["downloads"],
+  "host_permissions": ["http://127.0.0.1:47613/*"],
+  "background": { "service_worker": "background.js" },
+  "icons": { "128": "icon128.png" }
+}

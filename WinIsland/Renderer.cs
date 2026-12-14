@@ -15,6 +15,12 @@ public sealed class HitRegion
     // float is the horizontal cursor position as a 0..1 fraction within Rect.
     public Action<float>? OnDrag;
     public Action<float>? OnDragCommit;
+
+    /// <summary>
+    /// Optional: pressing and moving the cursor starts a drag out of the island
+    /// (tray files); a press without movement runs OnClick on release instead.
+    /// </summary>
+    public Action? OnDragOut;
 }
 
 public interface IIslandActions
@@ -61,6 +67,19 @@ public interface IIslandActions
     void DisconnectCalendar();
     void SetCalendarReminders(bool enabled);
     void UpdateAction();
+    void ToggleLyrics();
+    void SetCompactLyrics(bool enabled);
+    void InstallBrowserExtension();
+    void ToggleMediaApp(string aumid);
+    void OpenTrayItem(TrayItem item);
+    void RemoveTrayItem(TrayItem item);
+    void ClearTray();
+    void DragTrayItem(TrayItem item);
+    void SendTrayItem(TrayItem item);
+    void SendPickTo(string fingerprint);
+    void CancelSendPick();
+    void CancelTransfer();
+    void AnswerIncoming(bool accept);
 }
 
 /// <summary>
@@ -73,7 +92,7 @@ public interface IIslandActions
 /// are mapped through the active canvas transform, so they stay exact while the
 /// content is scaled or scrolled.
 /// </summary>
-public sealed class Renderer
+public sealed partial class Renderer
 {
     private readonly AppState _state;
     private readonly IIslandActions _act;
@@ -200,7 +219,7 @@ public sealed class Renderer
             speed = (Math.Abs(rect.Width - _lastRect.Width) + 1.6f * Math.Abs(rect.Height - _lastRect.Height)) / _dt / S;
         _lastRect = rect;
         float goo = Anim("goo", Clamp01(speed / 1100f), speed > 1 ? 14 : 6);
-        float shoulder = attached ? (11 + 9 * e) * S * (1 + 1.4f * goo) : 0;
+        float shoulder = attached ? (11 + 9 * e) * S * (1 + 0.7f * goo) : 0;
 
         using var shape = BuildShape(rect, radius, shoulder, attached);
         float ea = Clamp01((e - 0.3f) / 0.6f);
@@ -218,7 +237,7 @@ public sealed class Renderer
         {
             var crect = new SKRect(rect.MidX - compactSize.Width / 2f, rect.Top,
                 rect.MidX + compactSize.Width / 2f, rect.Top + compactSize.Height);
-            float s = Math.Clamp(rect.Width / compactSize.Width, 0.6f, 1.7f);
+            float s = Math.Clamp(rect.Width / compactSize.Width, 0.8f, 1.3f);
             _interactive = false;
             BeginLayer(ca, e * 6 * S, rect);
             canvas.Translate(rect.MidX, rect.Top);
@@ -233,11 +252,11 @@ public sealed class Renderer
         // ---- expanded contents: laid out at final size, scaled into the body ----
         if (ea > 0.01f)
         {
-            float navH = Layout.NavH * S;
+            float navH = (_state.Incoming != null ? 0 : Layout.NavH) * S;
             var erect = new SKRect(rect.MidX - expandedSize.Width / 2f, rect.Top,
                 rect.MidX + expandedSize.Width / 2f, rect.Top + expandedSize.Height);
             var body = new SKRect(erect.Left, erect.Top, erect.Right, erect.Bottom - navH);
-            float s = Math.Clamp(rect.Width / expandedSize.Width, 0.4f, 1.08f);
+            float s = Math.Clamp(rect.Width / expandedSize.Width, 0.7f, 1.02f);
             _interactive = e > 0.9f;
 
             // Quick fade + lift when switching tabs.
@@ -257,9 +276,12 @@ public sealed class Renderer
 
             // The tab bar tracks the live pill bottom, so it never gets clipped
             // while the panel resizes between tabs.
-            BeginLayer(ea, 0, new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
-            DrawNav(new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
-            canvas.Restore();
+            if (navH > 0)
+            {
+                BeginLayer(ea, 0, new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
+                DrawNav(new SKRect(rect.Left, rect.Bottom - navH, rect.Right, rect.Bottom));
+                canvas.Restore();
+            }
         }
 
         canvas.Restore(); // pill clip
@@ -277,6 +299,7 @@ public sealed class Renderer
 
     private void DrawView(SKRect b)
     {
+        if (_state.Incoming is { } incoming) { DrawIncoming(b, incoming); return; }
         switch (_state.View)
         {
             case ViewKind.Music: DrawMusic(b); break;
@@ -286,6 +309,7 @@ public sealed class Renderer
             case ViewKind.Agenda: DrawAgenda(b); break;
             case ViewKind.Monitor: DrawMonitor(b); break;
             case ViewKind.Clipboard: DrawClipboard(b); break;
+            case ViewKind.Tray: DrawTray(b); break;
             case ViewKind.Settings: DrawSettings(b); break;
         }
     }
@@ -636,11 +660,93 @@ public sealed class Renderer
         var media = _state.Media;
         bool hasMusic = media.HasSession && !string.IsNullOrEmpty(media.Title);
 
+        // Microphone privacy dot: the content gives up the trailing strip for it.
+        if (Layout.MicDotOn(_state))
+        {
+            float dotX = r.Right - 14 * S;
+            r = new SKRect(r.Left, r.Top, r.Right - Layout.MicDotW * S, r.Bottom);
+            MicDot(dotX, r.MidY);
+        }
+
         if (hasMusic) { CompactMusic(r, media); return; }
+        var dl = Layout.ActiveDownload(_state);
+        if (dl != null) { CompactDownload(r, dl); return; }
         if (_state.TimerRunning) { CompactTimer(r); return; }
         var ev = Layout.UpcomingEvent(_state);
         if (ev != null) { CompactEvent(r, ev); return; }
         CompactIdle(r);
+    }
+
+    /// <summary>iOS-style orange privacy dot with a soft glow; pops in when recording starts.</summary>
+    private void MicDot(float cx, float cy)
+    {
+        float k = AnimFrom("mic.dot", 1, 0, 10);
+        var orange = new SKColor(255, 159, 10);
+        float r = 3.6f * S * (0.6f + 0.4f * EaseOutBack(Clamp01(k)));
+        using (var glow = new SKPaint { IsAntialias = true, Color = orange.WithAlpha((byte)(90 * k)),
+                   MaskFilter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, 3 * S) })
+            _c.DrawCircle(cx, cy, r + 1.5f * S, glow);
+        Circle(cx, cy, r, orange.WithAlpha((byte)(255 * Clamp01(k))));
+    }
+
+    /// <summary>Download live activity: arrow badge, file name, and a ring with the percentage (or the speed).</summary>
+    private void CompactDownload(SKRect r, DownloadItem dl)
+    {
+        float midY = r.MidY;
+        float box = 24 * S;
+        var br = new SKRect(r.Left + 9 * S, midY - box / 2, r.Left + 9 * S + box, midY + box / 2);
+        var accent = IosTeal;
+        RoundRect(br, box / 2, accent.WithAlpha(46));
+        Icon(dl.Upload ? "\uE898" : "\uE896", br.MidX, br.MidY, 11.5f * S, accent);
+
+        float right = r.Right - 13 * S;
+        float blockW = DownloadBlock(right, midY, dl, accent);
+        float x0 = br.Right + 10 * S, x1 = right - blockW - 10 * S;
+        Marquee(dl.Status ?? dl.Name, x0, x1, Base(midY, 12.5f), _textSemi, 12.5f * S, dl.Status != null ? Fg2 : Fg, run: true);
+        RequestWake(0.5f);
+    }
+
+    /// <summary>Right-aligned progress readout: ring + "42%", or speed when the total is unknown. Returns its width.</summary>
+    private float DownloadBlock(float right, float midY, DownloadItem dl, SKColor accent)
+    {
+        float ringR = 6 * S;
+        string label;
+        float progress;
+        if (dl.Fraction is { } f && dl.Status == null)
+        {
+            label = $"{Math.Floor(f * 100)}%";
+            progress = Anim("dl.ring", f, 6);
+        }
+        else
+        {
+            label = dl.Status != null ? "" : FormatSpeed(dl.BytesPerSec);
+            progress = -1;
+        }
+        float tw = Measure(label, _display, 12 * S);
+        float w = tw + ringR * 2 + 6 * S;
+        float rx = right - w + ringR;
+        if (progress >= 0) MiniRing(rx, midY, ringR, progress, accent);
+        else
+        {
+            // Unknown total: a spinning arc.
+            using var p = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 2 * S, StrokeCap = SKStrokeCap.Round, Color = White(0.18f) };
+            _c.DrawCircle(rx, midY, ringR, p);
+            p.Color = accent;
+            float start = (float)(_time * 320 % 360);
+            using var path = new SKPath();
+            path.AddArc(new SKRect(rx - ringR, midY - ringR, rx + ringR, midY + ringR), start, 100);
+            _c.DrawPath(path, p);
+            RequestWake(1 / 30f);
+        }
+        Text(label, right, Base(midY, 12), _display, 12 * S, Fg, SKTextAlign.Right);
+        return w;
+    }
+
+    private static string FormatSpeed(double bps)
+    {
+        if (bps < 1) return "…";
+        if (bps >= 1024 * 1024) return (bps / (1024 * 1024)).ToString(bps >= 100 * 1024 * 1024 ? "0" : "0.0", Culture) + " MB/s";
+        return Math.Max(1, Math.Round(bps / 1024)).ToString("0", Culture) + " KB/s";
     }
 
     /// <summary>
@@ -670,6 +776,12 @@ public sealed class Renderer
             MiniRing(rightEdge - blockW + ringR, midY, ringR, TimerProgress(), tc);
             Text(t, rightEdge, Base(midY, 12.5f), _display, 12.5f * S, Fg, SKTextAlign.Right);
         }
+        else if (Layout.ActiveDownload(_state) is { } dl)
+        {
+            // Downloading while music plays: the ring takes the waveform's spot.
+            blockW = DownloadBlock(rightEdge, midY, dl, IosTeal);
+            RequestWake(0.5f);
+        }
         else
         {
             blockW = Waveform(rightEdge, midY, media.IsPlaying, _theme, 1f, "wf");
@@ -677,13 +789,66 @@ public sealed class Renderer
 
         float x0 = ar.Right + 10 * S, x1 = rightEdge - blockW - 10 * S;
         float tt = EaseOut(TextT);
+        var col = media.IsPlaying ? Fg : Fg2;
+
+        // Optional: the line being sung replaces the title while it plays.
+        string? lyric = _state.Settings.CompactLyrics && media.IsPlaying ? _state.Lyrics.CurrentLine(media) : null;
+        string shownText = lyric ?? media.Title;
+
+        // The pill widens to fit the sung line, easing slowly so it reads as a
+        // gentle breathing rather than a jump. Instrumental gaps keep the last width.
+        if (Layout.CompactLyricsOn(_state))
+        {
+            if (media.ArtKey != _cLyricKey) { _cLyricKey = media.ArtKey; _cLyricNeed = 0; }
+            float baseW = _state.TimerRunning ? 290 : 262;
+            if (lyric != null)
+                _cLyricNeed = Measure(lyric, _textSemi, 12.5f * S) / S + 43 + 23 + blockW / S + 8;
+            _state.CompactLyricExtra = Anim("clyr.w", Math.Clamp(_cLyricNeed - baseW, 0, 170), 4);
+        }
+        else lyric = null;
+        shownText = lyric ?? media.Title;
+        if (tt < 1)
+        {
+            // Track change: the swap animation owns the text for now.
+            _cLine = shownText; _cLinePrev = ""; _cLineAt = -10;
+        }
+        else
+        {
+            if (shownText != _cLine) { _cLinePrev = _cLine; _cLine = shownText; _cLineAt = _time; }
+            float lt = EaseOut(Clamp01((float)((_time - _cLineAt) / 0.38)));
+            if (lt < 1) _animating = true;
+            float oA = 1 - Clamp01(lt * 2f), iA = Clamp01((lt - 0.15f) / 0.85f);
+            if (oA > 0 && _cLinePrev.Length > 0)
+                Marquee(_cLinePrev, x0, x1, Base(midY, 12.5f) - 8 * S * lt, _textSemi, 12.5f * S, Fade(col, oA), run: false);
+            Marquee(_cLine, x0, x1, Base(midY, 12.5f) + 8 * S * (1 - lt), _textSemi, 12.5f * S,
+                Fade(col, iA), run: media.IsPlaying && lt >= 1);
+            ScheduleNextLyricWake(media);
+            return;
+        }
+
         float outA = 1 - Clamp01(tt * 2.2f), inA = Clamp01((tt - 0.2f) / 0.8f);
         if (outA > 0 && !string.IsNullOrEmpty(_prevMedia.Title))
             Marquee(_prevMedia.Title, x0, x1, Base(midY, 12.5f) - 9 * S * tt, _textSemi, 12.5f * S,
                 Fade(Fg, outA), run: false);
-        var col = media.IsPlaying ? Fg : Fg2;
         Marquee(media.Title, x0, x1, Base(midY, 12.5f) + 9 * S * (1 - tt), _textSemi, 12.5f * S,
             Fade(col, inA), run: media.IsPlaying && tt >= 1);
+    }
+
+    // Compact lyric-line swap state.
+    private string _cLine = "", _cLinePrev = "";
+    private double _cLineAt = -10;
+    private string _cLyricKey = "";
+    private float _cLyricNeed;
+
+    /// <summary>Wakes the renderer exactly when the next synced line starts (compact lyric line).</summary>
+    private void ScheduleNextLyricWake(MediaSnapshot media)
+    {
+        var lyr = _state.Lyrics;
+        if (!_state.Settings.CompactLyrics || !_state.LyricsOpen || !media.IsPlaying || lyr.Status != LyricsStatus.Synced || lyr.Key != media.ArtKey) return;
+        double t = media.ElapsedNow();
+        int i = lyr.IndexAt(t);
+        if (i + 1 < lyr.Lines.Length)
+            RequestWake((float)(lyr.Lines[i + 1].Time - LyricsSnapshot.Lead - t) + 0.01f);
     }
 
     private static float EaseOutBack(float t)
@@ -833,13 +998,24 @@ public sealed class Renderer
 
     private void DrawAlert(SKRect r, AlertInfo alert)
     {
-        if (alert.Image != null && alert.Progress == null) { NowPlayingAlert(r, alert); return; }
+        if (alert.Image != null && alert.Progress == null && !alert.AppIcon) { NowPlayingAlert(r, alert); return; }
 
         float box = 38 * S;
         float left = r.Left + 12 * S;
         var ir = new SKRect(left, r.MidY - box / 2, left + box, r.MidY + box / 2);
 
-        if (alert.Image != null) DrawRoundImage(alert.Image, ir, 11 * S);
+        if (alert.Image != null && alert.AppIcon)
+        {
+            // App icon (notifications): its own shape, drawn whole on a faint tile.
+            RoundRect(ir, 11 * S, White(0.07f));
+            var inner = SKRect.Inflate(ir, -5 * S, -5 * S);
+            using var p = new SKPaint { FilterQuality = SKFilterQuality.High, IsAntialias = true };
+            var img = alert.Image;
+            float sc = Math.Min(inner.Width / img.Width, inner.Height / img.Height);
+            float w = img.Width * sc, h = img.Height * sc;
+            _c.DrawImage(img, new SKRect(inner.MidX - w / 2, inner.MidY - h / 2, inner.MidX + w / 2, inner.MidY + h / 2), p);
+        }
+        else if (alert.Image != null) DrawRoundImage(alert.Image, ir, 11 * S);
         else
         {
             RoundRect(ir, 11 * S, alert.Accent.WithAlpha(46));
@@ -911,6 +1087,7 @@ public sealed class Renderer
         ViewKind.Agenda => "\uE787",
         ViewKind.Monitor => "\uE7F4",
         ViewKind.Clipboard => "\uE77F",
+        ViewKind.Tray => "\uE7B8",
         ViewKind.Settings => "\uE713",
         _ => "\uE700",
     };
@@ -962,25 +1139,93 @@ public sealed class Renderer
         var media = _state.Media;
         bool has = media.HasSession && !string.IsNullOrEmpty(media.Title);
 
-        // ---- hero artwork: fills the body height on the left ----
-        float pad = 16 * S;
-        float artSize = b.Height - pad * 2;
-        var ar = new SKRect(b.Left + pad, b.Top + pad, b.Left + pad + artSize, b.Top + pad + artSize);
-        float artR = 12 * S;
+        // 0 = player, 1 = lyrics. Each layout is drawn at its own size inside the
+        // body (which already has the target size), and the artwork morphs
+        // between the two spots while the rest cross-fades.
+        float m = Anim("lyr.mode", _state.LyricsOpen ? 1 : 0, 6.5f);
+        float k = m * m * (3 - 2 * m);
+        var nb = CenteredBody(b, Layout.ExpandedW, 236 - Layout.NavH);
+        var lb = CenteredBody(b, Layout.LyricsW, Layout.LyricsH - Layout.NavH);
 
+        if (k <= 0.001f) { DrawMusicNormal(nb, drawArt: true); if (has) LyricsButton(nb); return; }
+        if (k >= 0.999f) { DrawMusicLyrics(lb, drawArt: true, appear: 1); if (has) LyricsButton(lb); return; }
+
+        bool interactive = _interactive;
+        float outA = 1 - Clamp01(k * 1.8f);
+        float inA = Clamp01((k - 0.25f) / 0.75f);
+
+        // Player controls drift left and fade; the lyrics column slides in from the right.
+        if (outA > 0.01f)
+        {
+            _interactive = interactive && k < 0.5f;
+            BeginLayer(outA, 0, nb);
+            _c.Translate(-18 * S * (1 - outA), 0);
+            DrawMusicNormal(nb, drawArt: false);
+            _c.Restore();
+        }
+        if (inA > 0.01f)
+        {
+            _interactive = interactive && k >= 0.5f;
+            BeginLayer(Clamp01(inA * 1.4f), 0, lb);
+            _c.Translate(26 * S * (1 - inA), 0);
+            DrawMusicLyrics(lb, drawArt: false, appear: inA);
+            _c.Restore();
+        }
+        _interactive = interactive;
+
+        // Shared artwork, gliding between its two spots.
+        var artN = NormalArtRect(nb);
+        var artL = LyricsArtRect(lb);
+        var art = new SKRect(
+            artN.Left + (artL.Left - artN.Left) * k, artN.Top + (artL.Top - artN.Top) * k,
+            artN.Right + (artL.Right - artN.Right) * k, artN.Bottom + (artL.Bottom - artN.Bottom) * k);
+        DrawMusicArt(art, 12 * S, 38 * S, "artmorph");
+
+        if (has)
+        {
+            var cb = new SKRect(nb.Left + (lb.Left - nb.Left) * k, nb.Top, nb.Right + (lb.Right - nb.Right) * k, nb.Bottom);
+            LyricsButton(cb);
+        }
+        _animating = true;
+    }
+
+    private SKRect CenteredBody(SKRect b, float w, float h) =>
+        new(b.MidX - w * S / 2, b.Top, b.MidX + w * S / 2, b.Top + h * S);
+
+    private SKRect NormalArtRect(SKRect b)
+    {
+        float pad = 16 * S, size = b.Height - pad * 2;
+        return new SKRect(b.Left + pad, b.Top + pad, b.Left + pad + size, b.Top + pad + size);
+    }
+
+    /// <summary>Artwork with its soft shadow and hairline edge; shrinks a little while paused, like Apple Music.</summary>
+    private void DrawMusicArt(SKRect ar, float artR, float placeholder, string shadowTag)
+    {
+        var media = _state.Media;
+        bool has = media.HasSession && !string.IsNullOrEmpty(media.Title);
+        float big = Clamp01((ar.Width / S - 112) / 44); // 0 at lyrics size, 1 at player size
         using (var shp = new SKPath())
         {
-            shp.AddRoundRect(new SKRect(ar.Left + 6 * S, ar.Top + 10 * S, ar.Right - 6 * S, ar.Bottom + 8 * S), artR, artR);
-            SoftShadow(shp, new SKColor(0, 0, 0, 130), 12 * S, 0, "art");
+            float sx = (5 + big) * S, sy = (8 + 2 * big) * S;
+            shp.AddRoundRect(new SKRect(ar.Left + sx, ar.Top + sy, ar.Right - sx, ar.Bottom + sy * 0.8f), artR, artR);
+            SoftShadow(shp, new SKColor(0, 0, 0, (byte)(120 + 10 * big)), (10 + 2 * big) * S, 0, shadowTag);
         }
-
-        // Artwork shrinks a little while paused, like Apple Music.
         float playing = Anim("music.playing", has && media.IsPlaying ? 1 : 0, 9);
-        float inset = (1 - playing) * 7 * S;
+        float inset = (1 - playing) * (5 + 2 * big) * S;
         var shown = SKRect.Inflate(ar, -inset, -inset);
-        DrawCover(shown, artR, 38 * S);
-        using (var edge = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1 * S, Color = White(0.08f) })
-            _c.DrawRoundRect(shown, artR, artR, edge);
+        DrawCover(shown, artR, placeholder);
+        using var edge = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1 * S, Color = White(0.08f) };
+        _c.DrawRoundRect(shown, artR, artR, edge);
+    }
+
+    private void DrawMusicNormal(SKRect b, bool drawArt)
+    {
+        var media = _state.Media;
+        bool has = media.HasSession && !string.IsNullOrEmpty(media.Title);
+
+        // ---- hero artwork: fills the body height on the left ----
+        var ar = NormalArtRect(b);
+        if (drawArt) DrawMusicArt(ar, 12 * S, 38 * S, "art");
 
         // ---- right column ----
         float x0 = ar.Right + 18 * S, x1 = b.Right - 20 * S;
@@ -996,14 +1241,40 @@ public sealed class Renderer
         }
 
         float w = x1 - x0;
+        // Room for the lyrics toggle in the top-right corner.
+        float tw = w - 30 * S;
         // Title/artist: the outgoing pair drifts up and fades, the new one rises in.
         float tt = EaseOut(TextT);
         float outA = 1 - Clamp01(tt * 2.2f), inA = Clamp01((tt - 0.2f) / 0.8f);
         if (outA > 0 && !string.IsNullOrEmpty(_prevMedia.Title))
-            DrawTitleBlock(_prevMedia, x0, w, top - 10 * S * tt, outA);
-        DrawTitleBlock(media, x0, w, top + 10 * S * (1 - tt), inA);
+            DrawTitleBlock(_prevMedia, x0, tw, top - 10 * S * tt, outA);
+        DrawTitleBlock(media, x0, tw, top + 10 * S * (1 - tt), inA);
 
-        // ---- scrubber: thin bar that thickens under the cursor, no knob ----
+        DrawScrubber(x0, x1, top + 64 * S, media);
+
+        // ---- transport: solid vector glyphs ----
+        float cy = top + 106 * S;
+        float cx = (x0 + x1) / 2f;
+        float gap = 54 * S;
+        DrawTransport(cx, cy, gap, 1f, media);
+
+        DrawVolume(x0, x1, ar.Bottom - 8 * S);
+    }
+
+    /// <summary>Previous / play-pause / next centered on (cx, cy).</summary>
+    private void DrawTransport(float cx, float cy, float gap, float k, MediaSnapshot media)
+    {
+        TransportButton(cx - gap, cy, 17 * S * k, 22 * S * k, () => _act.MediaControl("previous"), (x, y, s) => DrawSkip(x, y, s, forward: false));
+        TransportButton(cx + gap, cy, 17 * S * k, 22 * S * k, () => _act.MediaControl("next"), (x, y, s) => DrawSkip(x, y, s, forward: true));
+        if (media.IsPlaying)
+            TransportButton(cx, cy, 24 * S * k, 26 * S * k, () => _act.MediaControl("toggle"), DrawPause);
+        else
+            TransportButton(cx, cy, 24 * S * k, 26 * S * k, () => _act.MediaControl("toggle"), DrawPlay);
+    }
+
+    /// <summary>Thin seek bar that thickens under the cursor (no knob), with elapsed / remaining below.</summary>
+    private void DrawScrubber(float x0, float x1, float barY, MediaSnapshot media)
+    {
         double dur = media.DurationSec;
         double elapsed = ComputeElapsed(media);
         if (media.IsPlaying) RequestWake(0.25f); // progress bar + elapsed time
@@ -1015,7 +1286,6 @@ public sealed class Renderer
             if (dur > 0) elapsed = prog * dur;
         }
 
-        float barY = top + 64 * S;
         var hit = new SKRect(x0 - 4 * S, barY - 10 * S, x1 + 4 * S, barY + 10 * S);
         bool hot = dur > 0 && (Hot(hit) || _state.MediaSeeking);
         float grow = Anim("seek.hot", hot ? 1 : 0, 18);
@@ -1034,19 +1304,6 @@ public sealed class Renderer
         string rem = dur > 0 ? "-" + PomodoroTimer.Format((int)Math.Max(0, dur - elapsed)) : "--:--";
         Text(el, x0, barY + 17 * S, _textSemi, 10.5f * S, timeCol);
         Text(rem, x1, barY + 17 * S, _textSemi, 10.5f * S, timeCol, SKTextAlign.Right);
-
-        // ---- transport: solid vector glyphs ----
-        float cy = top + 106 * S;
-        float cx = (x0 + x1) / 2f;
-        float gap = 54 * S;
-        TransportButton(cx - gap, cy, 17 * S, 22 * S, () => _act.MediaControl("previous"), (x, y, s) => DrawSkip(x, y, s, forward: false));
-        TransportButton(cx + gap, cy, 17 * S, 22 * S, () => _act.MediaControl("next"), (x, y, s) => DrawSkip(x, y, s, forward: true));
-        if (media.IsPlaying)
-            TransportButton(cx, cy, 24 * S, 26 * S, () => _act.MediaControl("toggle"), DrawPause);
-        else
-            TransportButton(cx, cy, 24 * S, 26 * S, () => _act.MediaControl("toggle"), DrawPlay);
-
-        DrawVolume(x0, x1, ar.Bottom - 8 * S);
     }
 
     private void DrawTitleBlock(MediaSnapshot m, float x0, float w, float top, float alpha)
@@ -1079,7 +1336,19 @@ public sealed class Renderer
         Icon(level <= 0.001f ? "\uE74F" : "\uE993", lx, cy, 11 * S, Fg2);
         AddRegion(new SKRect(lx - 11 * S, cy - 11 * S, lx + 11 * S, cy + 11 * S), () => _act.ToggleMute(), radius: 11 * S);
         float rx = x1 - 7 * S;
-        Icon("\uE995", rx, cy, 12 * S, Fg2);
+        // Bluetooth headphones with a battery report: their glyph and level
+        // take the loud-speaker spot, like AirPods in Apple Music.
+        var phones = _state.BtBatteries.FirstOrDefault(d => d.IsAudio);
+        if (phones != null)
+        {
+            string pct = phones.Percent + "%";
+            float pw = Measure(pct, _textSemi, 10.5f * S);
+            var pc = phones.Percent <= 20 ? IosOrange : Fg2;
+            Text(pct, x1, Base(cy, 10.5f), _textSemi, 10.5f * S, pc, SKTextAlign.Right);
+            rx = x1 - pw - 11 * S;
+            Icon("\uE7F6", rx, cy, 12 * S, Fg2);
+        }
+        else Icon("\uE995", rx, cy, 12 * S, Fg2);
 
         float sl = lx + 15 * S, sr = rx - 15 * S;
         var hit = new SKRect(sl - 4 * S, cy - 10 * S, sr + 4 * S, cy + 10 * S);
@@ -1834,6 +2103,69 @@ public sealed class Renderer
             () => _act.SetStartWithWindows(!st.StartWithWindows), "sw.startup", "\uE7E8", IosGreen);
         y += rowH + 22 * S;
 
+        // ---- Music ----
+        y = SectionHeader(Loc.T("section.music"), y, b);
+        card = Card(y, rowH, b);
+        SwitchRow(card, y, Loc.T("settings.compactlyrics"), st.CompactLyrics,
+            () => _act.SetCompactLyrics(!st.CompactLyrics), "sw.clyrics", "\uE8D6", IosPink);
+        y += rowH;
+        y = Footer(Loc.T("footer.lyrics"), y, b);
+
+        // ---- Media apps ----
+        y = SectionHeader(Loc.T("section.mediaapps"), y, b);
+        var apps = MediaAppList();
+        if (apps.Count == 0)
+        {
+            card = Card(y, rowH, b);
+            Text(Loc.T("mediaapps.none"), card.Left + 16 * S, Base(y + rowH / 2, 13), _text, 13 * S, Fg3);
+            y += rowH;
+        }
+        else
+        {
+            card = Card(y, rowH * apps.Count, b);
+            for (int i = 0; i < apps.Count; i++)
+            {
+                string id = apps[i];
+                bool browser = MediaApps.IsBrowser(id);
+                SwitchRow(card, y, MediaApps.DisplayName(id), MediaApps.IsAllowed(st, id), () => _act.ToggleMediaApp(id),
+                    "sw.mapp." + MediaApps.Key(id), browser ? "\uE774" : "\uE8D6", browser ? IosBlue : IosPink);
+                y = i < apps.Count - 1 ? NextRow(card, y) : y + rowH;
+            }
+        }
+        y = Footer(Loc.T("footer.mediaapps"), y, b);
+
+        // ---- Downloads ----
+        y = SectionHeader(Loc.T("section.downloads"), y, b);
+        card = Card(y, rowH, b);
+        if (_state.DownloadExtension)
+            InfoRow(card, y, Loc.T("dl.ext.on"), "", "\uE896", IosTeal, Fg3);
+        else
+            ButtonRow(card, y, Loc.T("dl.ext"), Accent, () => _act.InstallBrowserExtension(), icon: "\uE896", tile: IosTeal);
+        y += rowH;
+        y = Footer(Loc.T("footer.downloads"), y, b);
+
+        // ---- Phone (LocalSend) ----
+        y = SectionHeader(Loc.T("section.phone"), y, b);
+        var phones = _state.AllPhones;
+        if (phones.Length == 0)
+        {
+            card = Card(y, rowH, b);
+            InfoRow(card, y, Loc.T("ls.searching"), "", "\uE8EA", IosBlue, Fg3);
+            y += rowH;
+        }
+        else
+        {
+            int np = Math.Min(phones.Length, 5);
+            card = Card(y, rowH * np, b);
+            for (int i = 0; i < np; i++)
+            {
+                var p = phones[i];
+                InfoRow(card, y, p.Alias, p.IsQuickShare ? "Quick Share" : "LocalSend", p.IsMobile ? "\uE8EA" : "\uE7F8", p.IsQuickShare ? IosGreen : IosBlue, Fg3);
+                y = i < np - 1 ? NextRow(card, y) : y + rowH;
+            }
+        }
+        y = Footer(Loc.T("footer.phone"), y, b);
+
         // ---- Tabs ----
         y = SectionHeader(Loc.T("section.tabs"), y, b);
         var tabs = AppSettings.ToggleableTabs;
@@ -1848,10 +2180,10 @@ public sealed class Renderer
 
         // ---- Alerts ----
         y = SectionHeader(Loc.T("section.alerts"), y, b);
-        var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection };
-        string[] kindKeys = { "alert.volume", "alert.brightness", "alert.battery", "alert.connection" };
-        string[] kindIcons = { "\uE767", "\uE706", "\uE83F", "\uE701" };
-        SKColor[] kindColors = { IosPink, IosYellow, IosGreen, IosBlue };
+        var kinds = new[] { AlertKind.Volume, AlertKind.Brightness, AlertKind.Battery, AlertKind.Connection, AlertKind.Mic, AlertKind.Download };
+        string[] kindKeys = { "alert.volume", "alert.brightness", "alert.battery", "alert.connection", "alert.mic", "alert.download" };
+        string[] kindIcons = { "\uE767", "\uE706", "\uE83F", "\uE701", "\uE720", "\uE896" };
+        SKColor[] kindColors = { IosPink, IosYellow, IosGreen, IosBlue, IosOrange, IosTeal };
         card = Card(y, rowH * kinds.Length, b);
         for (int i = 0; i < kinds.Length; i++)
         {
@@ -1933,6 +2265,18 @@ public sealed class Renderer
 
     private float _settingsContentH = 1200;
 
+    /// <summary>Apps configured before plus apps seen this run, music players first, then by name.</summary>
+    private List<string> MediaAppList()
+    {
+        var all = new Dictionary<string, string>(); // key -> aumid
+        foreach (var id in _state.MediaSeenApps) all[MediaApps.Key(id)] = id;
+        foreach (var k in _state.Settings.MediaApps.Keys) all.TryAdd(k, k);
+        return all.Values
+            .OrderBy(id => MediaApps.IsBrowser(id) ? 1 : 0)
+            .ThenBy(id => MediaApps.DisplayName(id), StringComparer.OrdinalIgnoreCase)
+            .Take(12).ToList();
+    }
+
     private static readonly string AppVersion =
         (typeof(Renderer).Assembly
             .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
@@ -1947,6 +2291,7 @@ public sealed class Renderer
         ViewKind.Agenda => IosRed,
         ViewKind.Monitor => IosGreen,
         ViewKind.Clipboard => IosIndigo,
+        ViewKind.Tray => IosTeal,
         ViewKind.Camera => IosGray,
         _ => IosGray,
     };
@@ -2088,6 +2433,8 @@ public sealed class Renderer
         AlertKind.Brightness => _state.Settings.AlertBrightness,
         AlertKind.Battery => _state.Settings.AlertBattery,
         AlertKind.Connection => _state.Settings.AlertConnection,
+        AlertKind.Mic => _state.Settings.AlertMic,
+        AlertKind.Download => _state.Settings.AlertDownload,
         _ => true,
     };
 
@@ -2396,10 +2743,26 @@ public sealed class Renderer
     {
         if (color.Alpha == 0 || string.IsNullOrEmpty(s)) return;
         _tp.Color = color;
-        _tp.Typeface = tf;
         _tp.TextSize = size;
-        _tp.TextAlign = align;
-        _c.DrawText(s, x, y, _tp);
+        var runs = Runs(s, tf);
+        if (runs == null)
+        {
+            _tp.Typeface = tf;
+            _tp.TextAlign = align;
+            _c.DrawText(s, x, y, _tp);
+            return;
+        }
+
+        // Mixed scripts: draw each run in a font that has its glyphs.
+        float total = Measure(s, tf, size);
+        float cx = align == SKTextAlign.Center ? x - total / 2 : align == SKTextAlign.Right ? x - total : x;
+        _tp.TextAlign = SKTextAlign.Left;
+        foreach (var (text, face) in runs)
+        {
+            _tp.Typeface = face;
+            _c.DrawText(text, cx, y, _tp);
+            cx += _tp.MeasureText(text);
+        }
     }
 
     /// <summary>Draws an icon-font glyph centered on (cx, cy).</summary>
@@ -2424,9 +2787,18 @@ public sealed class Renderer
     {
         var key = (s, tf, size);
         if (_measureCache.TryGetValue(key, out float w)) return w;
-        _mp.Typeface = tf;
         _mp.TextSize = size;
-        w = _mp.MeasureText(s);
+        var runs = Runs(s, tf);
+        if (runs == null)
+        {
+            _mp.Typeface = tf;
+            w = _mp.MeasureText(s);
+        }
+        else
+        {
+            w = 0;
+            foreach (var (text, face) in runs) { _mp.Typeface = face; w += _mp.MeasureText(text); }
+        }
         if (_measureCache.Count > 4000) _measureCache.Clear();
         _measureCache[key] = w;
         return w;
@@ -2481,6 +2853,8 @@ public sealed class Renderer
         while (lo < hi)
         {
             int mid = (lo + hi + 1) / 2;
+            if (mid < s.Length && char.IsLowSurrogate(s[mid])) mid--; // keep surrogate pairs whole
+            if (mid <= lo) { hi = lo; break; }
             if (Measure(s[..mid] + ell, tf, size) <= maxWidth) lo = mid; else hi = mid - 1;
         }
         string result = lo == 0 ? ell : s[..lo].TrimEnd() + ell;
@@ -2491,16 +2865,43 @@ public sealed class Renderer
 
     private List<string> Wrap(string text, SKTypeface tf, float size, float maxW)
     {
+        // Break opportunities: after spaces, and around Chinese/Japanese
+        // characters (those scripts don't use spaces between words).
+        var tokens = new List<string>();
+        var sb = new System.Text.StringBuilder();
+        var e = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (e.MoveNext())
+        {
+            string el = e.GetTextElement();
+            bool cjk = IsCjk(el);
+            if (cjk && sb.Length > 0) { tokens.Add(sb.ToString()); sb.Clear(); }
+            sb.Append(el);
+            if (el == " " || cjk) { tokens.Add(sb.ToString()); sb.Clear(); }
+        }
+        if (sb.Length > 0) tokens.Add(sb.ToString());
+
         var lines = new List<string>();
         var line = "";
-        foreach (var word in text.Split(' '))
+        foreach (var tok in tokens)
         {
-            string t = line.Length == 0 ? word : line + " " + word;
-            if (Measure(t, tf, size) <= maxW || line.Length == 0) line = t;
-            else { lines.Add(line); line = word; }
+            string t = line + tok;
+            if (line.Trim().Length == 0 || Measure(t.TrimEnd(), tf, size) <= maxW) line = t;
+            else { lines.Add(line.TrimEnd()); line = tok.TrimStart(); }
         }
-        if (line.Length > 0) lines.Add(line);
+        if (line.Trim().Length > 0) lines.Add(line.TrimEnd());
         return lines;
+    }
+
+    private static bool IsCjk(string el)
+    {
+        if (el.Length == 0) return false;
+        int cp = char.ConvertToUtf32(el, 0);
+        return cp is >= 0x3000 and <= 0x30FF   // CJK punctuation, Hiragana, Katakana
+            or >= 0x3400 and <= 0x4DBF          // CJK Extension A
+            or >= 0x4E00 and <= 0x9FFF          // CJK Unified Ideographs
+            or >= 0xF900 and <= 0xFAFF          // CJK Compatibility Ideographs
+            or >= 0xFF00 and <= 0xFFEF          // full-width forms
+            or >= 0x20000 and <= 0x2FA1F;       // CJK Extensions B+
     }
 
     // =====================================================================
@@ -2547,14 +2948,7 @@ public sealed class Renderer
         _ => "\uE753",
     };
 
-    private static double ComputeElapsed(MediaSnapshot media)
-    {
-        double elapsed = media.PositionSec;
-        if (media.IsPlaying && media.PosTicks > 0)
-            elapsed += (DateTime.UtcNow.Ticks - media.PosTicks) / 1e7;
-        if (media.DurationSec > 0) elapsed = Math.Min(elapsed, media.DurationSec);
-        return elapsed < 0 ? 0 : elapsed;
-    }
+    private static double ComputeElapsed(MediaSnapshot media) => media.ElapsedNow();
 
     private static string FormatDate(DateTime d)
     {

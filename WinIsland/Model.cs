@@ -2,13 +2,14 @@ using SkiaSharp;
 
 namespace WinIsland;
 
-public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Settings }
+public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Tray, Settings }
 
 public sealed class MediaSnapshot
 {
     public bool HasSession;
     public string Title = "";
     public string Artist = "";
+    public string Album = "";
     public bool IsPlaying;
     public SKImage? Art;
     public string ArtKey = "";
@@ -23,6 +24,126 @@ public sealed class MediaSnapshot
     public double PositionSec;
     public double DurationSec;
     public long PosTicks; // UtcNow ticks when Position was sampled
+
+    /// <summary>Playback position right now: the sampled position plus the time since it was sampled.</summary>
+    public double ElapsedNow()
+    {
+        double elapsed = PositionSec;
+        if (IsPlaying && PosTicks > 0)
+            elapsed += (DateTime.UtcNow.Ticks - PosTicks) / 1e7;
+        if (DurationSec > 0) elapsed = Math.Min(elapsed, DurationSec);
+        return Math.Max(0, elapsed);
+    }
+}
+
+public enum LyricsStatus { None, Loading, Synced, Plain, NotFound }
+
+/// <summary>A file kept on the island's tray (a reference: the file itself stays where it is).</summary>
+public sealed class TrayItem
+{
+    public string Path { get; set; } = "";
+    public DateTime AddedUtc { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore] public string Name => System.IO.Path.GetFileName(Path.TrimEnd('\\')) is { Length: > 0 } n ? n : Path;
+    /// <summary>Refreshed by TrayStore (disk checks stay off the render thread).</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public volatile bool IsFolder;
+    [System.Text.Json.Serialization.JsonIgnore] public volatile bool Missing;
+    /// <summary>Shell thumbnail or icon, loaded in the background.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public volatile SKImage? Thumb;
+}
+
+/// <summary>A phone or computer running LocalSend on the local network.</summary>
+public sealed record LsDevice(string Fingerprint, string Alias, string Ip, int Port, string Protocol, string? DeviceType, string? DeviceModel)
+{
+    public DateTime LastSeenUtc { get; init; } = DateTime.UtcNow;
+    public bool IsMobile => DeviceType == "mobile";
+    public bool IsQuickShare => Protocol == "qs";
+}
+
+/// <summary>A phone asking to send files to this PC; answered from the island.</summary>
+public sealed class IncomingRequest
+{
+    public string From = "";
+    public int FileCount;
+    public long TotalBytes;
+    public string FirstName = "";
+    /// <summary>Up to a few file names, for the preview chips.</summary>
+    public List<string> Names = new();
+    /// <summary>When the request arrived (drives the countdown; it times out after <see cref="TimeoutSec"/>).</summary>
+    public DateTime CreatedUtc = DateTime.UtcNow;
+    public const int TimeoutSec = 60;
+    /// <summary>"LocalSend" or "Quick Share".</summary>
+    public string Via = "LocalSend";
+    /// <summary>Quick Share's 4-digit code (also shown on the phone), empty for LocalSend.</summary>
+    public string Pin = "";
+    public readonly TaskCompletionSource<bool> Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+}
+
+/// <summary>A battery level of a connected Bluetooth device.</summary>
+public sealed record BtBattery(string Address, string Name, int Percent, bool IsAudio);
+
+/// <summary>A download in progress, from the browser extension or the Downloads folder watcher.</summary>
+public sealed class DownloadItem
+{
+    public string Id = "";
+    public string Name = "";
+    public long Received;
+    /// <summary>Total size in bytes, or -1 when unknown (folder watcher).</summary>
+    public long Total = -1;
+    public double BytesPerSec;
+    /// <summary>True when the data comes from the browser extension (exact progress).</summary>
+    public bool Exact;
+
+    // LocalSend transfers reuse the same live activity.
+    /// <summary>Sending to a phone (up arrow) rather than downloading.</summary>
+    public bool Upload;
+    /// <summary>Optional status line instead of the speed ("waiting for the phone…").</summary>
+    public string? Status;
+
+    public float? Fraction => Total > 0 ? (float)Math.Clamp((double)Received / Total, 0, 1) : null;
+}
+
+public readonly record struct LyricLine(double Time, string Text);
+
+/// <summary>Lyrics of the current track, published by LyricsService.</summary>
+public sealed class LyricsSnapshot
+{
+    /// <summary>Track key (MediaSnapshot.ArtKey) these lyrics belong to.</summary>
+    public string Key = "";
+    public LyricsStatus Status = LyricsStatus.None;
+
+    /// <summary>Time-stamped lines, sorted by time. Empty text marks an instrumental break.</summary>
+    public LyricLine[] Lines = Array.Empty<LyricLine>();
+
+    /// <summary>Unsynced lyrics, one entry per line (Status == Plain).</summary>
+    public string[] PlainLines = Array.Empty<string>();
+
+    /// <summary>Highlight lines a touch early, like Apple Music, so they never feel late.</summary>
+    public const double Lead = 0.25;
+
+    /// <summary>Index of the line being sung at <paramref name="t"/> seconds, or -1 before the first line.</summary>
+    public int IndexAt(double t)
+    {
+        t += Lead;
+        int lo = 0, hi = Lines.Length - 1, found = -1;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) / 2;
+            if (Lines[mid].Time <= t) { found = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        return found;
+    }
+
+    /// <summary>The synced line for the given track at its current position, or null (not synced, gap, other track).</summary>
+    public string? CurrentLine(MediaSnapshot media)
+    {
+        if (Status != LyricsStatus.Synced || Key != media.ArtKey) return null;
+        int i = IndexAt(media.ElapsedNow());
+        if (i < 0) return null;
+        string text = Lines[i].Text;
+        return text.Length == 0 ? null : text;
+    }
 }
 
 public sealed class WeatherSnapshot
@@ -83,6 +204,8 @@ public sealed class AlertInfo
     public string? Subtitle;
     public SKColor Accent = new(10, 132, 255);
     public SKImage? Image; // optional artwork shown instead of the glyph
+    /// <summary>Image is an app icon (drawn whole on a tile) rather than album art.</summary>
+    public bool AppIcon;
     /// <summary>When set (0..1), a progress bar replaces the subtitle line.</summary>
     public float? Progress;
 }
@@ -98,6 +221,45 @@ public sealed class AppState
     public volatile WeatherSnapshot Weather = new();
     public volatile MonitorSnapshot Monitor = new();
     public volatile CalendarSnapshot Calendar = new();
+    public volatile LyricsSnapshot Lyrics = new();
+
+    // Media-session apps seen this run (AppUserModelIds), for Settings › Media apps.
+    public volatile string[] MediaSeenApps = Array.Empty<string>();
+
+    // Microphone privacy indicator (MicService): apps recording right now.
+    public volatile bool MicInUse;
+    public volatile string[] MicApps = Array.Empty<string>();
+
+    // Connected Bluetooth devices that report a battery level (ConnectivityService).
+    public volatile BtBattery[] BtBatteries = Array.Empty<BtBattery>();
+
+    // Downloads in progress (DownloadService), oldest first.
+    public volatile DownloadItem[] Downloads = Array.Empty<DownloadItem>();
+
+    // LocalSend: devices seen on the network, transfers in progress (shown like
+    // downloads), an incoming request waiting for Accept/Decline, and files
+    // waiting for the user to pick which device to send them to (UI thread).
+    public volatile LsDevice[] Phones = Array.Empty<LsDevice>();
+    /// <summary>Android phones found through Quick Share (Protocol == "qs").</summary>
+    public volatile LsDevice[] QsDevices = Array.Empty<LsDevice>();
+    /// <summary>Every send target: Quick Share phones first (native on Android), then LocalSend devices.</summary>
+    public LsDevice[] AllPhones => QsDevices.Concat(Phones).ToArray();
+    public volatile DownloadItem[] Transfers = Array.Empty<DownloadItem>();
+    public volatile IncomingRequest? Incoming;
+    public List<string>? SendPick;
+    /// <summary>Drop targets laid out by the renderer this frame (window pixels → "tray" or a device fingerprint).</summary>
+    public List<(SKRect rect, string target)> DropTargets = new();
+    public volatile bool DownloadExtension; // the browser extension reported in this session
+
+    // Lyrics panel (UI thread). LyricsScroll is a manual offset from wheel
+    // browsing; it eases back to the active line a few seconds after the last
+    // wheel tick (LyricsScrollTicks).
+    public bool LyricsOpen;
+    public float LyricsScroll;
+    public long LyricsScrollTicks;
+
+    // Extra compact-pill width (logical px) to fit the sung line, eased by the renderer.
+    public volatile float CompactLyricExtra;
 
     // Interaction
     public volatile bool Hovered;
@@ -150,7 +312,13 @@ public sealed class AppState
     /// configured expand mode (hover vs click), pin state and the composer.
     /// </summary>
     public bool IsExpanded(ExpandMode mode) =>
-        (mode == ExpandMode.Hover ? Hovered : ClickExpanded) || Pinned || Composer.Active;
+        (mode == ExpandMode.Hover ? Hovered : ClickExpanded) || Pinned || Composer.Active || DropHover || Incoming != null;
+
+    // File tray (UI thread). DropHover is set while files are dragged over the
+    // island; DropX/DropY is the cursor in window-local physical pixels.
+    public Services.TrayStore? Tray;
+    public bool DropHover;
+    public float DropX, DropY;
 
     // Persisted user settings (loaded at startup, mutated on the UI thread).
     public AppSettings Settings = new();

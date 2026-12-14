@@ -9,7 +9,7 @@ public enum AppLanguage { Portuguese, English }
 public enum ExpandMode { Click, Hover }
 
 /// <summary>Categories of system alert that can be silenced individually.</summary>
-public enum AlertKind { Volume, Brightness, Battery, Connection }
+public enum AlertKind { Volume, Brightness, Battery, Connection, Mic, Download }
 
 /// <summary>A single checklist entry, persisted with the rest of the settings.</summary>
 public sealed class TaskItem
@@ -58,11 +58,30 @@ public sealed class AppSettings
     public bool AlertBattery { get; set; } = true;
     public bool AlertConnection { get; set; } = true;
 
+    /// <summary>Orange dot + alert while an app records from the microphone.</summary>
+    public bool AlertMic { get; set; } = true;
+
+    /// <summary>Live download progress on the island and "download complete" alerts.</summary>
+    public bool AlertDownload { get; set; } = true;
+
     /// <summary>Theme accent (ARGB). Drives chips, music progress and accent text.</summary>
     public int AccentArgb { get; set; } = unchecked((int)0xFF0A84FF);
 
     /// <summary>Tint the island with the dominant color of the current album art.</summary>
     public bool UseArtColor { get; set; } = true;
+
+    /// <summary>Show the line being sung on the compact pill (when synced lyrics exist).</summary>
+    public bool CompactLyrics { get; set; } = true;
+
+    /// <summary>Lyrics switched on with the lyrics button (remembered across launches).</summary>
+    public bool LyricsOpen { get; set; } = false;
+
+    /// <summary>
+    /// Media apps the user turned on/off, keyed by lowercase AppUserModelId.
+    /// Apps not listed use MediaApps.DefaultAllowed (music players on, browsers off).
+    /// Replaced wholesale on change (never mutated) so the media thread can read it safely.
+    /// </summary>
+    public Dictionary<string, bool> MediaApps { get; set; } = new();
 
     /// <summary>Persist the clipboard history to disk (off = memory only).</summary>
     public bool ClipboardPersist { get; set; } = false;
@@ -80,7 +99,7 @@ public sealed class AppSettings
     public int SettingsVersion { get; set; }
 
     [JsonIgnore]
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     /// <summary>
     /// Which toggleable tabs show in the nav, in display order. Settings is
@@ -90,7 +109,7 @@ public sealed class AppSettings
     public List<ViewKind> EnabledTabs { get; set; } = new()
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Camera,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera,
     };
 
     /// <summary>Checklist items shown in the Tasks tab.</summary>
@@ -113,7 +132,7 @@ public sealed class AppSettings
     public static readonly ViewKind[] ToggleableTabs =
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Camera,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera,
     };
 
     [JsonIgnore]
@@ -160,9 +179,14 @@ public sealed class AppSettings
             // v2 added the Agenda, Monitor and Clipboard tabs: show them once.
             foreach (var v in new[] { ViewKind.Agenda, ViewKind.Monitor, ViewKind.Clipboard })
                 if (!EnabledTabs.Contains(v)) EnabledTabs.Add(v);
-            EnabledTabs.Sort((x, y) =>
-                Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
         }
+        if (SettingsVersion < 3)
+        {
+            // v3 added the file tray tab.
+            if (!EnabledTabs.Contains(ViewKind.Tray)) EnabledTabs.Add(ViewKind.Tray);
+        }
+        EnabledTabs.Sort((x, y) =>
+            Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
         SettingsVersion = CurrentVersion;
         Save();
     }
@@ -202,6 +226,49 @@ public static class Loc
         ["tab.agenda"] = "Agenda",
         ["tab.monitor"] = "Sistema",
         ["tab.clipboard"] = "Copiados",
+        ["tab.tray"] = "Bandeja",
+        ["tray.empty"] = "Arraste arquivos até a ilha para guardá-los aqui",
+        ["tray.drop"] = "Solte para guardar na bandeja",
+        ["tray.clear"] = "Limpar",
+        ["tray.count"] = "{0} itens",
+        ["tray.count1"] = "1 item",
+        ["tray.added"] = "{0} na bandeja",
+        ["tray.missing"] = "Não encontrado",
+        ["tray.keep"] = "Guardar na bandeja",
+        ["ls.nfiles"] = "{0} arquivos",
+        ["qs.connecting"] = "Conectando ao celular…",
+        ["qs.waitpin"] = "Aceite no celular · PIN {0}",
+        ["qs.closed"] = "O celular encerrou a conexão",
+        ["qs.nospace"] = "Sem espaço no celular",
+        ["qs.text"] = "Texto",
+        ["qs.textcopied"] = "Texto copiado",
+        ["ls.waiting"] = "Aguardando aceitar no celular…",
+        ["ls.rejected"] = "Recusado no celular",
+        ["ls.pin"] = "O LocalSend pediu PIN: desative o PIN no celular",
+        ["ls.busy"] = "O celular está ocupado com outro envio",
+        ["ls.failed"] = "Falha ao enviar",
+        ["ls.cancelled"] = "Transferência cancelada",
+        ["ls.noanswer"] = "O celular não respondeu",
+        ["ls.sent"] = "Enviado para {0}",
+        ["ls.received"] = "Recebido de {0}",
+        ["ls.incoming"] = "{0} quer enviar",
+        ["ls.andmore"] = "{0} e mais {1}",
+        ["ls.wants1"] = "quer enviar 1 item",
+        ["ls.wantsn"] = "quer enviar {0} itens",
+        ["ls.accept"] = "Aceitar",
+        ["ls.decline"] = "Recusar",
+        ["ls.sendto"] = "Enviar para {0}",
+        ["ls.nodevice"] = "Abra o LocalSend no celular",
+        ["ls.pick"] = "Enviar para:",
+        ["ls.cancel"] = "Cancelar",
+        ["ls.mobile"] = "Celular",
+        ["ls.desktop"] = "Computador",
+        ["ls.searching"] = "Procurando dispositivos com LocalSend…",
+        ["section.phone"] = "Celular (Quick Share e LocalSend)",
+        ["footer.phone"] = "Android (Samsung, Google e outros): use o Quick Share nativo, sem instalar nada. Para receber, o PC aparece no Compartilhar do Android. Para enviar, deixe a visibilidade do Quick Share do celular em \"Todos\" e o Bluetooth do PC ligado. iPhone: instale o LocalSend (grátis). Tudo usa o mesmo Wi-Fi; o que chegar vai para Downloads\\Quick Share ou Downloads\\LocalSend e aparece na bandeja. Se o Windows perguntar, permita o acesso em redes privadas.",
+        ["tray.noapp"] = "Sem app padrão: mostrando na pasta",
+        ["tray.openfailed"] = "Não foi possível abrir",
+        ["tray.hint"] = "arraste para levar",
         ["section.appearance"] = "Aparência",
         ["section.behavior"] = "Comportamento",
         ["section.tabs"] = "Abas visíveis",
@@ -239,6 +306,15 @@ public static class Loc
         ["ago.hour"] = "há {0} h",
         ["ago.day"] = "há {0} d",
         ["music.nothing"] = "Nada tocando agora",
+        ["section.music"] = "Música",
+        ["section.mediaapps"] = "Apps de mídia",
+        ["mediaapps.none"] = "Toque algo em qualquer app para ele aparecer aqui",
+        ["footer.mediaapps"] = "Só os apps ligados aparecem na ilha. Apps de música novos entram ligados; navegadores e outros entram desligados.",
+        ["settings.compactlyrics"] = "Letra na ilha fechada",
+        ["footer.lyrics"] = "Letras sincronizadas do LRCLIB (lrclib.net). O balão na aba Música liga e desliga a letra; desligada, ela também some da ilha fechada. Clique numa linha para pular até ela.",
+        ["lyrics.none"] = "Letra indisponível",
+        ["lyrics.none.sub"] = "Não encontramos a letra desta música",
+        ["lyrics.unsynced"] = "Letra não sincronizada",
         ["music.hint"] = "Toque algo no Spotify, YouTube ou outro app",
         ["timer.start"] = "Iniciar",
         ["timer.pause"] = "Pausar",
@@ -277,6 +353,9 @@ public static class Loc
         ["alert.brightness"] = "Brilho",
         ["alert.battery"] = "Bateria",
         ["alert.connection"] = "Conexão",
+        ["alert.mic"] = "Microfone em uso",
+        ["alert.download"] = "Downloads",
+        ["mic.inuse"] = "Microfone em uso",
         ["pin.toast.on"] = "Modo fixo",
         ["pin.toast.off"] = "Modo fixo desativado",
         ["hud.volume"] = "Volume",
@@ -290,6 +369,14 @@ public static class Loc
         ["wifi.connected"] = "Wi-Fi conectado",
         ["wifi.disconnected"] = "Wi-Fi desconectado",
         ["bt.connected"] = "Conectado",
+        ["bt.lowbattery"] = "{0}: bateria fraca",
+        ["dl.done"] = "Download concluído",
+        ["dl.downloading"] = "Baixando",
+        ["dl.ext"] = "Instalar extensão do navegador",
+        ["dl.ext.on"] = "Extensão conectada",
+        ["dl.ext.toast"] = "Pasta aberta: carregue-a em chrome://extensions",
+        ["footer.downloads"] = "Sem a extensão, o WinIsland vê os downloads pela pasta Downloads (velocidade, sem porcentagem). Com ela, mostra a porcentagem exata: abra chrome://extensions (ou edge://extensions), ative o Modo do desenvolvedor, clique em Carregar sem compactação e escolha a pasta aberta.",
+        ["section.downloads"] = "Downloads",
         ["bt.disconnected"] = "Desconectado",
         ["test.title"] = "Notificação de teste",
         ["test.subtitle"] = "É assim que aparece na ilha",
@@ -340,6 +427,49 @@ public static class Loc
         ["tab.agenda"] = "Agenda",
         ["tab.monitor"] = "System",
         ["tab.clipboard"] = "Clipboard",
+        ["tab.tray"] = "Tray",
+        ["tray.empty"] = "Drag files onto the island to keep them here",
+        ["tray.drop"] = "Drop to keep on the tray",
+        ["tray.clear"] = "Clear",
+        ["tray.count"] = "{0} items",
+        ["tray.count1"] = "1 item",
+        ["tray.added"] = "{0} on the tray",
+        ["tray.missing"] = "Not found",
+        ["tray.keep"] = "Keep on the tray",
+        ["ls.nfiles"] = "{0} files",
+        ["qs.connecting"] = "Connecting to the phone…",
+        ["qs.waitpin"] = "Accept on the phone · PIN {0}",
+        ["qs.closed"] = "The phone closed the connection",
+        ["qs.nospace"] = "Not enough space on the phone",
+        ["qs.text"] = "Text",
+        ["qs.textcopied"] = "Text copied",
+        ["ls.waiting"] = "Waiting for the phone to accept…",
+        ["ls.rejected"] = "Declined on the phone",
+        ["ls.pin"] = "LocalSend asked for a PIN: turn the PIN off on the phone",
+        ["ls.busy"] = "The phone is busy with another transfer",
+        ["ls.failed"] = "Couldn't send",
+        ["ls.cancelled"] = "Transfer cancelled",
+        ["ls.noanswer"] = "The phone didn't answer",
+        ["ls.sent"] = "Sent to {0}",
+        ["ls.received"] = "Received from {0}",
+        ["ls.incoming"] = "{0} wants to send",
+        ["ls.andmore"] = "{0} and {1} more",
+        ["ls.wants1"] = "wants to send 1 item",
+        ["ls.wantsn"] = "wants to send {0} items",
+        ["ls.accept"] = "Accept",
+        ["ls.decline"] = "Decline",
+        ["ls.sendto"] = "Send to {0}",
+        ["ls.nodevice"] = "Open LocalSend on your phone",
+        ["ls.pick"] = "Send to:",
+        ["ls.cancel"] = "Cancel",
+        ["ls.mobile"] = "Phone",
+        ["ls.desktop"] = "Computer",
+        ["ls.searching"] = "Looking for devices running LocalSend…",
+        ["section.phone"] = "Phone (Quick Share and LocalSend)",
+        ["footer.phone"] = "Android (Samsung, Google and others): uses the built-in Quick Share, nothing to install. To receive, the PC shows up in Android's Share sheet. To send, set the phone's Quick Share visibility to \"Everyone\" and keep the PC's Bluetooth on. iPhone: install LocalSend (free). Everything uses the same Wi-Fi; what arrives goes to Downloads\\Quick Share or Downloads\\LocalSend and shows up on the tray. If Windows asks, allow access on private networks.",
+        ["tray.noapp"] = "No default app: showing it in its folder",
+        ["tray.openfailed"] = "Couldn't open it",
+        ["tray.hint"] = "drag to take",
         ["section.appearance"] = "Appearance",
         ["section.behavior"] = "Behavior",
         ["section.tabs"] = "Visible tabs",
@@ -377,6 +507,15 @@ public static class Loc
         ["ago.hour"] = "{0} h ago",
         ["ago.day"] = "{0} d ago",
         ["music.nothing"] = "Nothing playing",
+        ["section.music"] = "Music",
+        ["section.mediaapps"] = "Media apps",
+        ["mediaapps.none"] = "Play something in any app and it shows up here",
+        ["footer.mediaapps"] = "Only apps that are on show up on the island. New music apps start on; browsers and other apps start off.",
+        ["settings.compactlyrics"] = "Lyrics on the closed island",
+        ["footer.lyrics"] = "Synced lyrics from LRCLIB (lrclib.net). The bubble on the Music tab turns lyrics on and off; when off, they also leave the closed island. Click a line to jump to it.",
+        ["lyrics.none"] = "No lyrics available",
+        ["lyrics.none.sub"] = "We couldn't find lyrics for this song",
+        ["lyrics.unsynced"] = "Lyrics not synced",
         ["music.hint"] = "Play something in Spotify, YouTube or any app",
         ["timer.start"] = "Start",
         ["timer.pause"] = "Pause",
@@ -415,6 +554,9 @@ public static class Loc
         ["alert.brightness"] = "Brightness",
         ["alert.battery"] = "Battery",
         ["alert.connection"] = "Connection",
+        ["alert.mic"] = "Microphone in use",
+        ["alert.download"] = "Downloads",
+        ["mic.inuse"] = "Microphone in use",
         ["pin.toast.on"] = "Pinned",
         ["pin.toast.off"] = "Unpinned",
         ["hud.volume"] = "Volume",
@@ -428,6 +570,14 @@ public static class Loc
         ["wifi.connected"] = "Wi-Fi connected",
         ["wifi.disconnected"] = "Wi-Fi disconnected",
         ["bt.connected"] = "Connected",
+        ["bt.lowbattery"] = "{0}: low battery",
+        ["dl.done"] = "Download complete",
+        ["dl.downloading"] = "Downloading",
+        ["dl.ext"] = "Install browser extension",
+        ["dl.ext.on"] = "Extension connected",
+        ["dl.ext.toast"] = "Folder opened: load it in chrome://extensions",
+        ["footer.downloads"] = "Without the extension, WinIsland follows downloads through the Downloads folder (speed, no percentage). With it you get the exact percentage: open chrome://extensions (or edge://extensions), turn on Developer mode, click Load unpacked and pick the folder that opened.",
+        ["section.downloads"] = "Downloads",
         ["bt.disconnected"] = "Disconnected",
         ["test.title"] = "Test notification",
         ["test.subtitle"] = "This is how it shows on the island",

@@ -63,6 +63,9 @@ internal sealed class IslandApp : IIslandActions
     private WeatherService _weather = null!;
     private MonitorService _monitor = null!;
     private CalendarService _calendar = null!;
+    private LyricsService _lyrics = null!;
+    private MicService _mic = null!;
+    private DownloadService _downloads = null!;
     private bool _clipListener;
 
     // GitHub update state. _pendingUpdate is set from a background task and read
@@ -119,13 +122,34 @@ internal sealed class IslandApp : IIslandActions
     private bool _trayAdded;
     private IntPtr _appIcon;
 
+    // File tray drag and drop (UI thread).
+    private IslandDropTarget? _dropTarget;
+    private ViewKind? _viewBeforeDrop;
+    private HitRegion? _pendingDragOut;   // pressed tray tile: click on release, or drag on move
+    private float _pressX, _pressY;
+    private bool _draggingOut;
+
+    private LocalSendService _localSend = null!;
+    private WinIsland.QuickShare.QuickShareService _quickShare = null!;
+
+    // Work posted from background threads to run on the UI thread (RunLoop drains it).
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _uiQueue = new();
+
+    private void RunOnUi(Action a)
+    {
+        _uiQueue.Enqueue(a);
+        PostMessage(_hwnd, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
+    }
+
     public void Run()
     {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         timeBeginPeriod(1); // 1 ms timer resolution for the fallback frame pacing
+        DragDropNative.OleInitialize(IntPtr.Zero); // drag and drop needs OLE on this (STA) thread
 
         _state.Settings = AppSettings.Load();
         Loc.Lang = _state.Settings.Language;
+        _state.LyricsOpen = _state.Settings.LyricsOpen;
 
         IntPtr hInstance = GetModuleHandle(null);
         _appIcon = LoadAppIcon();
@@ -166,6 +190,22 @@ internal sealed class IslandApp : IIslandActions
         _weather = new WeatherService(_state, notify);
         _monitor = new MonitorService(_state);
         _calendar = new CalendarService(_state, notify);
+        _lyrics = new LyricsService(_state, notify);
+        _media.TrackChanged += _lyrics.OnTrackChanged;
+        _mic = new MicService(_state, notify);
+        _downloads = new DownloadService(_state, notify);
+        _state.Tray = new TrayStore(notify);
+        _localSend = new LocalSendService(_state, notify);
+        // Files received from a phone also go on the tray.
+        _localSend.Received += (paths, _) => RunOnUi(() => _state.Tray?.Add(paths));
+        _quickShare = new WinIsland.QuickShare.QuickShareService(_state, notify);
+        _quickShare.Received += (paths, _) => RunOnUi(() => _state.Tray?.Add(paths));
+        _quickShare.TextReceived += text => RunOnUi(() =>
+        {
+            if (ClipboardHistory.WriteToClipboard(_hwnd, text)) _state.ShowToast("\uE8C8", Loc.T("qs.textcopied"));
+        });
+        _dropTarget = new IslandDropTarget(_hwnd, OnDropEnter, OnDropOver, OnDropLeave, OnDrop);
+        DragDropNative.RegisterDragDrop(_hwnd, _dropTarget);
         _state.Clipboard.SetPersist(_state.Settings.ClipboardPersist);
 
         BuildSurface();
@@ -181,6 +221,10 @@ internal sealed class IslandApp : IIslandActions
         _weather.Start();
         _monitor.Start();
         _calendar.Start();
+        _mic.Start();
+        _downloads.Start();
+        _localSend.Start();
+        _quickShare.Start();
 
         // Clipboard history: the OS posts WM_CLIPBOARDUPDATE on every change.
         _clipListener = AddClipboardFormatListener(_hwnd);
@@ -201,6 +245,7 @@ internal sealed class IslandApp : IIslandActions
             PostThreadMessage(_mouseHookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
 
         RemoveTrayIcon();
+        if (_dropTarget != null) DragDropNative.RevokeDragDrop(_hwnd);
     }
 
     private void AddTrayIcon()
@@ -481,6 +526,11 @@ internal sealed class IslandApp : IIslandActions
 
         while (true)
         {
+            while (_uiQueue.TryDequeue(out var job))
+            {
+                try { job(); } catch (Exception ex) { ErrorLog.Write("ui job", ex); }
+                _needsRender = true;
+            }
             while (PeekMessage(out MSG msg, IntPtr.Zero, 0, 0, PM_REMOVE))
             {
                 if (msg.message == WM_QUIT) return;
@@ -613,6 +663,17 @@ internal sealed class IslandApp : IIslandActions
                     _drag.OnDrag?.Invoke(Frac(_drag.Rect, LoWord(lParam)));
                     return IntPtr.Zero;
                 }
+                // A pressed tray tile that moves a few pixels becomes a file drag.
+                if (_pendingDragOut != null
+                    && (Math.Abs(LoWord(lParam) - _pressX) > 5 || Math.Abs(HiWord(lParam) - _pressY) > 5))
+                {
+                    var r = _pendingDragOut;
+                    _pendingDragOut = null;
+                    ReleaseCapture();
+                    _state.PointerDown = false;
+                    r.OnDragOut?.Invoke();
+                    return IntPtr.Zero;
+                }
                 // Hover drives expansion in Hover mode, and the small "swell"
                 // affordance in Click mode.
                 if (!_state.Hovered)
@@ -656,6 +717,16 @@ internal sealed class IslandApp : IIslandActions
                 return IntPtr.Zero;
 
             case WM_MOUSEWHEEL:
+                // Lyrics panel: browse the lines (eases back to the sung line later).
+                if (_state.View == ViewKind.Music && _state.LyricsOpen
+                    && _state.IsExpanded(_state.Settings.ExpandMode))
+                {
+                    int delta = HiWord(wParam);
+                    _state.LyricsScroll += -delta / 120f * 48f * _scale;
+                    _state.LyricsScrollTicks = DateTime.UtcNow.Ticks;
+                    _needsRender = true;
+                    return IntPtr.Zero;
+                }
                 // Scroll the list views when expanded.
                 if (Layout.IsScrollable(_state.View)
                     && _state.IsExpanded(_state.Settings.ExpandMode)
@@ -706,6 +777,13 @@ internal sealed class IslandApp : IIslandActions
                             SetCapture(hWnd);
                             r.OnDrag?.Invoke(Frac(r.Rect, lx));
                         }
+                        else if (r.OnDragOut != null)
+                        {
+                            // Tray tile: decide on release (click) or on move (drag out).
+                            _pendingDragOut = r;
+                            _pressX = lx; _pressY = ly;
+                            SetCapture(hWnd);
+                        }
                         else
                         {
                             r.OnClick();
@@ -747,6 +825,14 @@ internal sealed class IslandApp : IIslandActions
             {
                 _state.PointerDown = false;
                 _needsRender = true;
+                if (_pendingDragOut != null)
+                {
+                    var pr = _pendingDragOut;
+                    _pendingDragOut = null;
+                    ReleaseCapture();
+                    pr.OnClick();
+                    return IntPtr.Zero;
+                }
                 if (_drag != null)
                 {
                     var d = _drag;
@@ -909,6 +995,8 @@ internal sealed class IslandApp : IIslandActions
         _state.View = view;
         _needsRender = true;
         UpdateCamera();
+        // Opening the tray: look for phones so the send buttons have targets.
+        if (view == ViewKind.Tray && _quickShare != null) { _quickShare.Discover(); _localSend.Refresh(); }
     }
 
     public void TimerToggle() => _timer.Toggle();
@@ -937,23 +1025,16 @@ internal sealed class IslandApp : IIslandActions
     }
 
     /// <summary>
-    /// Attached mode gets livelier springs (a little overshoot, like the island
-    /// is elastic and stuck to the edge); floating keeps the calmer original feel.
+    /// Critically damped springs (damping = 2·√stiffness): the island eases in
+    /// and settles without overshooting, and the stiffness keeps it calm rather
+    /// than snappy. Both styles share the feel.
     /// </summary>
     private void ApplySpringFeel()
     {
-        if (Layout.Attached(_state))
-        {
-            _sw.Stiffness = 250; _sw.Damping = 19;
-            _sh.Stiffness = 250; _sh.Damping = 18;
-            _sExp.Stiffness = 220; _sExp.Damping = 23;
-        }
-        else
-        {
-            _sw.Stiffness = 220; _sw.Damping = 24;
-            _sh.Stiffness = 220; _sh.Damping = 24;
-            _sExp.Stiffness = 200; _sExp.Damping = 26;
-        }
+        const double size = 160, open = 140;
+        _sw.Stiffness = size; _sw.Damping = 2 * Math.Sqrt(size);
+        _sh.Stiffness = size; _sh.Damping = 2 * Math.Sqrt(size);
+        _sExp.Stiffness = open; _sExp.Damping = 2 * Math.Sqrt(open);
     }
 
     public void SetLanguage(AppLanguage lang)
@@ -1010,14 +1091,30 @@ internal sealed class IslandApp : IIslandActions
         // Mirror what NotificationService produces so the preview is faithful.
         // Alerts only show on the collapsed island, so the user sees it once the
         // cursor leaves the (currently expanded) Settings view.
+        _testIcon ??= LoadTestIcon();
         _state.SetAlert(new AlertInfo
         {
             Icon = "\uEA8F", // bell
             Title = Loc.T("test.title"),
             Subtitle = Loc.T("test.subtitle"),
             Accent = (SKColor)(uint)_state.Settings.AccentArgb,
+            Image = _testIcon,
+            AppIcon = _testIcon != null,
         }, 5000);
         _needsRender = true;
+    }
+
+    private SKImage? _testIcon;
+
+    /// <summary>WinIsland's own icon, so the test looks like a real app notification.</summary>
+    private static SKImage? LoadTestIcon()
+    {
+        try
+        {
+            string path = Path.Combine(AppContext.BaseDirectory, "logo.ico");
+            return File.Exists(path) ? SKImage.FromEncodedData(File.ReadAllBytes(path)) : null;
+        }
+        catch { return null; }
     }
 
     public void ToggleTask(int index)
@@ -1127,6 +1224,8 @@ internal sealed class IslandApp : IIslandActions
             case AlertKind.Brightness: s.AlertBrightness = !s.AlertBrightness; break;
             case AlertKind.Battery: s.AlertBattery = !s.AlertBattery; break;
             case AlertKind.Connection: s.AlertConnection = !s.AlertConnection; break;
+            case AlertKind.Mic: s.AlertMic = !s.AlertMic; break;
+            case AlertKind.Download: s.AlertDownload = !s.AlertDownload; break;
         }
         s.Save();
         _needsRender = true;
@@ -1181,6 +1280,224 @@ internal sealed class IslandApp : IIslandActions
     {
         _state.Settings.UseArtColor = enabled;
         _state.Settings.Save();
+        _needsRender = true;
+    }
+
+    public void ToggleLyrics()
+    {
+        _state.LyricsOpen = !_state.LyricsOpen;
+        _state.Settings.LyricsOpen = _state.LyricsOpen;
+        _state.Settings.Save();
+        _state.LyricsScroll = 0;
+        _state.LyricsScrollTicks = 0;
+        _needsRender = true;
+    }
+
+    public void SetCompactLyrics(bool enabled)
+    {
+        _state.Settings.CompactLyrics = enabled;
+        _state.Settings.Save();
+        _needsRender = true;
+    }
+
+    // ---- file tray: drops onto the island ----
+
+    private void OnDropEnter(int sx, int sy)
+    {
+        if (_draggingOut) return; // our own tile coming back over the island
+        _state.DropHover = true;
+        _localSend.Refresh(); // phones that just opened LocalSend show up as targets
+        _quickShare.Discover(); // and Android phones with Quick Share visibility on
+        OnDropOver(sx, sy);
+        if (_state.View != ViewKind.Tray)
+        {
+            _viewBeforeDrop = _state.View;
+            SelectView(ViewKind.Tray);
+        }
+        _needsRender = true;
+    }
+
+    private void OnDropOver(int sx, int sy)
+    {
+        if (!_state.DropHover) return;
+        _state.DropX = sx - _winX;
+        _state.DropY = sy - _winY;
+        _needsRender = true;
+    }
+
+    private void OnDropLeave()
+    {
+        if (!_state.DropHover) return;
+        _state.DropHover = false;
+        if (_viewBeforeDrop is { } v) SelectView(v);
+        _viewBeforeDrop = null;
+        _needsRender = true;
+    }
+
+    private void OnDrop(List<string> files, int sx, int sy)
+    {
+        if (!_state.DropHover) return;
+        _state.DropHover = false;
+        _viewBeforeDrop = null;
+        _state.ClickExpanded = true;
+        _needsRender = true;
+
+        // Which target is under the cursor (laid out by the renderer last frame)?
+        float lx = sx - _winX, ly = sy - _winY;
+        string target = "tray";
+        foreach (var (rect, id) in _state.DropTargets)
+            if (rect.Contains(lx, ly)) { target = id; break; }
+        if (target != "tray" && _state.AllPhones.FirstOrDefault(p => p.Fingerprint == target) is { } phone)
+        {
+            SendTo(phone, files);
+            return;
+        }
+
+        int added = _state.Tray?.Add(files) ?? 0;
+        if (added > 0)
+            _state.ShowToast("\uE7B8", string.Format(Loc.T("tray.added"),
+                added == 1 ? Loc.T("tray.count1") : string.Format(Loc.T("tray.count"), added)), 1800);
+    }
+
+    // ---- LocalSend ----
+
+    public void SendTrayItem(TrayItem item) => SendFiles(new List<string> { item.Path });
+
+    /// <summary>Sends to the only phone around, or asks which one when there are several.</summary>
+    private void SendFiles(List<string> paths)
+    {
+        var phones = _state.AllPhones;
+        if (phones.Length == 1)
+        {
+            SendTo(phones[0], paths);
+            _state.SendPick = null;
+        }
+        else
+        {
+            // Zero (still searching) or several: show the picker bar on the tray.
+            _state.SendPick = paths;
+            _localSend.Refresh();
+            _quickShare.Discover();
+        }
+        _needsRender = true;
+    }
+
+    public void SendPickTo(string fingerprint)
+    {
+        var paths = _state.SendPick;
+        _state.SendPick = null;
+        if (paths != null && _state.AllPhones.FirstOrDefault(p => p.Fingerprint == fingerprint) is { } phone)
+            SendTo(phone, paths);
+        _needsRender = true;
+    }
+
+    public void CancelSendPick() { _state.SendPick = null; _needsRender = true; }
+
+    public void CancelTransfer() { _localSend.CancelSend(); _quickShare.CancelSend(); _needsRender = true; }
+
+    /// <summary>Quick Share for Android phones found that way, LocalSend for the rest.</summary>
+    private void SendTo(LsDevice phone, List<string> paths)
+    {
+        if (phone.IsQuickShare) _ = _quickShare.SendAsync(phone, paths);
+        else _ = _localSend.SendAsync(phone, paths);
+    }
+
+    public void AnswerIncoming(bool accept)
+    {
+        _state.Incoming?.Answer.TrySetResult(accept);
+        _state.Incoming = null;
+        _needsRender = true;
+    }
+
+    // ---- file tray: actions ----
+
+    public void OpenTrayItem(TrayItem item)
+    {
+        _needsRender = true;
+        // Check the disk now: the cached flag can lag behind (a browser still
+        // finishing the file, a file that came back).
+        bool exists = File.Exists(item.Path) || Directory.Exists(item.Path);
+        item.Missing = !exists;
+        if (!exists) { _state.ShowToast("\uE783", Loc.T("tray.missing")); return; }
+        try
+        {
+            Process.Start(new ProcessStartInfo(item.Path) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            // The default app is missing or broken (e.g. an uninstalled Photos app:
+            // "package not found"). Offer Windows' "Open with" picker, then Explorer.
+            ErrorLog.Write("OpenTrayItem " + item.Path, ex);
+            try
+            {
+                Process.Start(new ProcessStartInfo(item.Path) { UseShellExecute = true, Verb = "openas" });
+                return;
+            }
+            catch (Exception exAs) { ErrorLog.Write("OpenTrayItem/openas", exAs); }
+            try
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", "/select,\"" + item.Path + "\"") { UseShellExecute = true });
+                _state.ShowToast("\uE8B7", Loc.T("tray.noapp"), 2200);
+            }
+            catch (Exception ex2)
+            {
+                ErrorLog.Write("OpenTrayItem/explorer", ex2);
+                _state.ShowToast("\uE783", Loc.T("tray.openfailed"));
+            }
+        }
+    }
+
+    public void RemoveTrayItem(TrayItem item)
+    {
+        _state.Tray?.Remove(item);
+        _needsRender = true;
+    }
+
+    public void ClearTray()
+    {
+        _state.Tray?.Clear();
+        _state.Scroll[(int)ViewKind.Tray] = 0;
+        _needsRender = true;
+    }
+
+    /// <summary>Drags a tray file out to Explorer, a chat, an upload field… (copy; the original stays put).</summary>
+    public void DragTrayItem(TrayItem item)
+    {
+        if (item.Missing) return;
+        _draggingOut = true;
+        try { FileDrag.Start(_hwnd, new[] { item.Path }); }
+        finally
+        {
+            _draggingOut = false;
+            // OLE ran its own loop: the cursor may have left without a WM_MOUSELEAVE.
+            _state.PointerDown = false;
+            _needsRender = true;
+        }
+    }
+
+    /// <summary>Turns a media app on/off for the island (Settings › Media apps).</summary>
+    public void ToggleMediaApp(string aumid)
+    {
+        var s = _state.Settings;
+        // Copy-on-write: the media thread reads this dictionary without locks.
+        var next = new Dictionary<string, bool>(s.MediaApps) { [MediaApps.Key(aumid)] = !MediaApps.IsAllowed(s, aumid) };
+        s.MediaApps = next;
+        s.Save();
+        _media.Refresh();
+        _needsRender = true;
+    }
+
+    /// <summary>Opens the bundled extension folder so it can be loaded unpacked in the browser.</summary>
+    public void InstallBrowserExtension()
+    {
+        string dir = Path.Combine(AppContext.BaseDirectory, "extension", "chromium");
+        if (!Directory.Exists(dir)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + dir + "\"") { UseShellExecute = true });
+            _state.ShowToast("\uE896", Loc.T("dl.ext.toast"), 3500);
+        }
+        catch { }
         _needsRender = true;
     }
 

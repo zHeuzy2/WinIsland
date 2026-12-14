@@ -155,9 +155,129 @@ internal static class Snapshot
         Shot("expanded-music-empty", true);
         state.Media = playing;
 
+        // ---- lyrics ----
+        playing.ArtKey = playing.Title + "|" + playing.Artist;
+        var lrc = "[00:30.10] Waiting in a car\n[00:34.37] Waiting for a ride in the dark\n[00:38.88] The night city grows\n"
+            + "[00:43.33] Look at the horizon glow\n[00:47.78] \n[01:14.23] Waiting in a car\n[01:18.88] Waiting for a ride in the dark\n"
+            + "[01:23.26] Drinking in the lounge\n[01:27.82] Following the neon signs\n[01:32.47] Waiting for a roar\n"
+            + "[01:36.80] Looking at the mutating skyline\n[01:41.20] The city is my church\n[01:45.70] It wraps me in the sparkling twilight\n";
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Synced, Lines = LyricsService.ParseLrc(lrc) };
+        state.LyricsOpen = true;
+        playing.PositionSec = 80; playing.PosTicks = DateTime.UtcNow.Ticks; playing.IsPlaying = false;
+        Shot("lyrics-synced", true);
+        playing.PositionSec = 55;
+        Shot("lyrics-gap", true);
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Loading };
+        Shot("lyrics-loading", true);
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.NotFound };
+        Shot("lyrics-notfound", true);
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Plain,
+            PlainLines = lrc.Split('\n').Select(l => l.Length > 11 ? l[11..] : "").ToArray() };
+        Shot("lyrics-plain", true);
+        state.LyricsOpen = false;
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Synced, Lines = LyricsService.ParseLrc(lrc) };
+        playing.PositionSec = 80; playing.PosTicks = DateTime.UtcNow.Ticks; playing.IsPlaying = true;
+        state.LyricsOpen = true;
+        Shot("compact-lyrics", false);
+        Shot("compact-lyrics", false);
+        playing.PositionSec = 98; playing.PosTicks = DateTime.UtcNow.Ticks;
+        Shot("compact-lyrics-long", false);
+        Shot("compact-lyrics-long", false);
+        state.LyricsOpen = false;
+        Shot("compact-lyrics-off", false);
+
+        // Korean / Japanese / Chinese lines need font fallback.
+        var cjk = "[00:30.00] 너의 이름을 부르면 (Call my name)\n[00:34.00] 君の名前を呼んだら、夜が明けていく\n[00:38.00] 我们一起走过的路，是我最美的回忆\n[00:42.00] Ooh, 사랑해 🎶\n";
+        var cjkLyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Synced, Lines = LyricsService.ParseLrc(cjk) };
+        state.Lyrics = cjkLyrics;
+        state.LyricsOpen = true;
+        playing.PositionSec = 35; playing.PosTicks = DateTime.UtcNow.Ticks; playing.IsPlaying = false;
+        Shot("lyrics-cjk", true);
+        playing.IsPlaying = true; playing.PositionSec = 39; playing.PosTicks = DateTime.UtcNow.Ticks;
+        Shot("compact-lyrics-cjk", false);
+        Shot("compact-lyrics-cjk", false);
+        state.LyricsOpen = false;
+        state.Lyrics = new LyricsSnapshot { Key = playing.ArtKey, Status = LyricsStatus.Synced, Lines = LyricsService.ParseLrc(lrc) };
+        playing.PositionSec = 98; playing.PosTicks = DateTime.UtcNow.Ticks;
+        Shot("expanded-music-lyricsbtn", true);
+        Shot("lyrics-opening", true, change: () => state.LyricsOpen = true, after: 9);
+        Shot("lyrics-closing", true, change: () => state.LyricsOpen = false, after: 9);
+        state.Lyrics = new LyricsSnapshot();
+        playing.PositionSec = 83;
+
+        // ---- downloads, mic, bluetooth ----
+        state.Downloads = new[] { new DownloadItem { Id = "x:1", Name = "ubuntu-24.04-desktop-amd64.iso", Received = 2_400_000_000, Total = 5_800_000_000, BytesPerSec = 12_400_000, Exact = true } };
+        Shot("compact-download-music", false);
+        state.MicInUse = true; state.MicApps = new[] { "Discord" };
+        Shot("compact-mic-music", false);
+        var m0 = state.Media; state.Media = new MediaSnapshot();
+        Shot("compact-download-mic", false);
+        state.Downloads = new[] { new DownloadItem { Id = "f:1", Name = "relatorio-final.pdf", Received = 800_000, BytesPerSec = 3_200_000 } };
+        state.MicInUse = false;
+        Shot("compact-download-folder", false);
+        state.Downloads = Array.Empty<DownloadItem>();
+        state.Media = m0;
+        state.BtBatteries = new[] { new BtBattery("A0AC6949864A", "Buds2 Pro de Guilherme", 96, true) };
+        state.View = ViewKind.Music;
+        Shot("expanded-music-bt", true);
+        state.BtBatteries = Array.Empty<BtBattery>();
+        state.SetAlert(new AlertInfo { Icon = "\uE7F6", Title = "Buds2 Pro de Guilherme", Progress = 0.96f, Accent = new SKColor(48, 209, 88) }, 60000);
+        Shot("compact-bt-alert", false);
+        state.SetAlert(new AlertInfo { Icon = "\uE720", Title = Loc.T("mic.inuse"), Subtitle = "Discord", Accent = new SKColor(255, 159, 10) }, 60000);
+        Shot("compact-mic-alert", false);
+        state.SetAlert(new AlertInfo { Icon = "\uE73E", Title = Loc.T("dl.done"), Subtitle = "ubuntu-24.04-desktop-amd64.iso", Accent = new SKColor(48, 209, 88) }, 60000);
+        Shot("compact-dl-alert", false);
+        state.SetAlert(new AlertInfo(), -1);
+
         state.View = ViewKind.Settings;
         state.Scroll[(int)ViewKind.Settings] = 380 * Scale;
         Shot("expanded-settings-scrolled", true);
+
+        // ---- file tray ----
+        state.Tray = new TrayStore(() => { }, persist: false);
+        state.View = ViewKind.Tray;
+        Shot("tray-empty", true);
+        state.DropHover = true;
+        Shot("tray-empty-drop", true);
+        state.DropHover = false;
+        string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+        var sample = new[] { "README.md", "WinIsland\\demo\\screens\\music.png", "WinIsland\\demo\\screens\\tasks.png", "WinIsland\\logo.ico",
+            "installer", "build-release.ps1", "WinIsland\\Renderer.cs", "nao-existe.pdf" }.Select(p => Path.Combine(root, p)).Reverse();
+        state.Tray.Add(sample);
+        Thread.Sleep(1500); // thumbnails load in the background
+        Shot("tray-items", true);
+        state.DropHover = true;
+        Shot("tray-items-drop", true);
+        state.Phones = new[]
+        {
+            new LsDevice("b", "iPad", "192.168.0.21", 53317, "https", "mobile", "Apple"),
+        };
+        state.QsDevices = new[] { new LsDevice("qs:abcd", "Galaxy S23 do Gui", "192.168.0.20", 40000, "qs", "mobile", null) };
+        Shot("tray-drop-phones", true);
+        state.DropHover = false;
+        state.SendPick = new List<string> { "x" };
+        Shot("tray-sendpick", true);
+        state.SendPick = null;
+        state.Transfers = new[] { new DownloadItem { Id = "ls:send", Name = "music.png → Galaxy S23 do Gui", Upload = true, Total = 1000, Status = Loc.T("ls.waiting") } };
+        var mm = state.Media; state.Media = new MediaSnapshot();
+        Shot("compact-send-waiting", false);
+        state.Transfers = new[] { new DownloadItem { Id = "ls:send", Name = "music.png → Galaxy S23 do Gui", Upload = true, Received = 620, Total = 1000, BytesPerSec = 8_000_000 } };
+        Shot("compact-send-progress", false);
+        state.Transfers = Array.Empty<DownloadItem>();
+        state.Media = mm;
+        state.Incoming = new IncomingRequest { From = "Galaxy S23 do Gui", FileCount = 5, TotalBytes = 4_400_000, FirstName = "IMG_20261213_1830.jpg", Via = "Quick Share", Pin = "9250",
+            Names = new List<string> { "IMG_20261213_1830.jpg", "VID_20261213_1832.mp4", "Comprovante.pdf" }, CreatedUtc = DateTime.UtcNow.AddSeconds(-18) };
+        Shot("incoming", true);
+        state.Incoming = new IncomingRequest { From = "iPhone de Ana", FileCount = 1, TotalBytes = 2_100_000, FirstName = "IMG_0042.HEIC", Names = new List<string> { "IMG_0042.HEIC" } };
+        Shot("incoming-localsend", true);
+        state.Incoming = null;
+        state.Phones = Array.Empty<LsDevice>();
+        state.QsDevices = Array.Empty<LsDevice>();
+        state.DropHover = false;
+        state.MediaSeenApps = new[] { "Spotify.exe", "Chrome", "308046B0AF4A39CB", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic" };
+        state.Scroll[(int)ViewKind.Settings] = 560 * Scale;
+        Shot("expanded-settings-mediaapps", true);
+        state.MediaSeenApps = Array.Empty<string>();
         state.Scroll[(int)ViewKind.Settings] = 0;
 
         state.View = ViewKind.Music;
@@ -181,6 +301,12 @@ internal static class Snapshot
         Shot("compact-hud", false);
         state.SetAlert(new AlertInfo { Icon = "\uEA8F", Title = Loc.T("test.title"), Subtitle = Loc.T("test.subtitle"), Accent = new SKColor(10, 132, 255) }, 60000);
         Shot("compact-alert", false);
+        var ico = Path.Combine(AppContext.BaseDirectory, "logo.ico");
+        if (File.Exists(ico))
+        {
+            state.SetAlert(new AlertInfo { Title = "Ana Souza", Subtitle = "Bora almoçar hoje? Tô saindo agora", Image = SKImage.FromEncodedData(File.ReadAllBytes(ico)), AppIcon = true }, 60000);
+            Shot("compact-alert-appicon", false);
+        }
         state.Media = media;
 
         Console.WriteLine("Snapshots written to " + Path.GetFullPath(outDir));
@@ -301,5 +427,18 @@ internal static class Snapshot
         public void DisconnectCalendar() { }
         public void SetCalendarReminders(bool enabled) { }
         public void UpdateAction() { }
+        public void ToggleLyrics() { }
+        public void SetCompactLyrics(bool enabled) { }
+        public void InstallBrowserExtension() { }
+        public void ToggleMediaApp(string aumid) { }
+        public void OpenTrayItem(TrayItem item) { }
+        public void RemoveTrayItem(TrayItem item) { }
+        public void ClearTray() { }
+        public void DragTrayItem(TrayItem item) { }
+        public void SendTrayItem(TrayItem item) { }
+        public void SendPickTo(string fingerprint) { }
+        public void CancelSendPick() { }
+        public void CancelTransfer() { }
+        public void AnswerIncoming(bool accept) { }
     }
 }

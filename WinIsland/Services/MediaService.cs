@@ -1,4 +1,4 @@
-using SkiaSharp;
+﻿using SkiaSharp;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
 
@@ -18,6 +18,12 @@ public sealed class MediaService
     private SKImage? _lastArt;
     private SKColor? _lastArtColor;
     private string _artRetriedKey = "";
+
+    /// <summary>
+    /// Fires on the polling thread when a new track (title/artist) shows up,
+    /// including the first one after startup or after playback stopped.
+    /// </summary>
+    public event Action<MediaSnapshot>? TrackChanged;
 
     public MediaService(AppState state, Action notify)
     {
@@ -67,6 +73,36 @@ public sealed class MediaService
         catch { _watched = null; }
     }
 
+    // While a track change is in flight, players often report a gap: the session
+    // disappears for a moment, or the title comes back empty, before the next
+    // track is published. Showing that gap blanks the island to 'Nothing playing'
+    // and, because the renderer only animates track-to-track swaps, kills the
+    // swap animation. So a gap shorter than this keeps the last track on screen.
+    private static readonly long EmptyGraceTicks = TimeSpan.FromMilliseconds(2500).Ticks;
+    private const int SlowPollMs = 3000, FastPollMs = 250;
+
+    private MediaSnapshot? _lastGood;   // last snapshot that had a title
+    private long _emptySinceTicks;      // when the current gap started (0 = no gap)
+    private long _fastUntilTicks;       // poll every FastPollMs until this time
+    private string _lastTrackKey = "";  // drives the now-playing alert
+    private AlertInfo? _trackAlert;     // alert of the current track, to patch in late artwork
+    private string _trackAlertKey = "";
+    private long _trackSeenTicks;       // when the current track key first appeared
+    // How long to keep fast-polling for artwork that hasn't arrived (some sources never send any).
+    private static readonly long ArtWaitTicks = TimeSpan.FromSeconds(4).Ticks;
+
+    /// <summary>
+    /// Polls every FastPollMs for a few seconds (after a skip or while data is
+    /// settling). <paramref name="wakeNow"/> also triggers an immediate poll; the
+    /// poll loop itself passes false, or it would spin without any delay.
+    /// </summary>
+    private void PollFast(int ms = 3000, bool wakeNow = false)
+    {
+        long until = DateTime.UtcNow.Ticks + TimeSpan.FromMilliseconds(ms).Ticks;
+        if (until > _fastUntilTicks) _fastUntilTicks = until;
+        if (wakeNow) Wake();
+    }
+
     private async Task LoopAsync()
     {
         try
@@ -81,17 +117,87 @@ public sealed class MediaService
         {
             try
             {
-                Watch(_manager?.GetCurrentSession());
-                await PollAsync();
+                var session = PickSession();
+                Watch(session);
+                await PollAsync(session);
             }
             catch { /* keep polling */ }
-            await _wake.WaitAsync(3000);
+            int wait = DateTime.UtcNow.Ticks < _fastUntilTicks ? FastPollMs : SlowPollMs;
+            await _wake.WaitAsync(wait);
         }
     }
 
-    private async Task PollAsync()
+    /// <summary>
+    /// Picks the session to show among the apps the user allows (Settings â€º
+    /// Media apps): the system's current session when allowed, otherwise an
+    /// allowed one that is playing, then the app we were already showing (Windows
+    /// briefly reports no session mid-skip), then any allowed one.
+    /// </summary>
+    private GlobalSystemMediaTransportControlsSession? PickSession()
     {
-        var session = _manager?.GetCurrentSession();
+        if (_manager == null) return null;
+        var settings = _state.Settings;
+        IReadOnlyList<GlobalSystemMediaTransportControlsSession> sessions;
+        try { sessions = _manager.GetSessions(); }
+        catch { sessions = Array.Empty<GlobalSystemMediaTransportControlsSession>(); }
+
+        var allowed = new List<GlobalSystemMediaTransportControlsSession>();
+        var seen = _state.MediaSeenApps;
+        foreach (var s in sessions)
+        {
+            string id;
+            try { id = s.SourceAppUserModelId ?? ""; } catch { continue; }
+            if (id.Length == 0) continue;
+            if (!seen.Contains(id, StringComparer.OrdinalIgnoreCase))
+                _state.MediaSeenApps = seen = seen.Append(id).ToArray();
+            if (MediaApps.IsAllowed(settings, id)) allowed.Add(s);
+        }
+        _picked = null;
+        if (allowed.Count == 0) return null;
+
+        GlobalSystemMediaTransportControlsSession? pick = null;
+        try
+        {
+            var current = _manager.GetCurrentSession();
+            if (current != null && allowed.Any(a => SameApp(a, current))) pick = current;
+        }
+        catch { }
+        pick ??= allowed.FirstOrDefault(IsPlayingSession);
+        string last = _lastGood?.SourceApp ?? "";
+        if (pick == null && last.Length > 0)
+            pick = allowed.FirstOrDefault(a => string.Equals(AppId(a), last, StringComparison.OrdinalIgnoreCase));
+        pick ??= allowed[0];
+        _picked = pick;
+        return pick;
+    }
+
+    private volatile GlobalSystemMediaTransportControlsSession? _picked;
+
+    /// <summary>Asks for an immediate re-pick (the allowed apps changed).</summary>
+    public void Refresh()
+    {
+        _skipHold = true; // a just-disabled app shouldn't linger through the grace period
+        Wake();
+    }
+
+    private volatile bool _skipHold;
+
+    private static string AppId(GlobalSystemMediaTransportControlsSession s)
+    {
+        try { return s.SourceAppUserModelId ?? ""; } catch { return ""; }
+    }
+
+    private static bool SameApp(GlobalSystemMediaTransportControlsSession a, GlobalSystemMediaTransportControlsSession b) =>
+        ReferenceEquals(a, b) || string.Equals(AppId(a), AppId(b), StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPlayingSession(GlobalSystemMediaTransportControlsSession s)
+    {
+        try { return s.GetPlaybackInfo().PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing; }
+        catch { return false; }
+    }
+
+    private async Task PollAsync(GlobalSystemMediaTransportControlsSession? session)
+    {
         var snap = new MediaSnapshot();
 
         if (session != null)
@@ -102,6 +208,7 @@ public sealed class MediaService
                 snap.HasSession = true;
                 snap.Title = props.Title ?? "";
                 snap.Artist = props.Artist ?? "";
+                snap.Album = props.AlbumTitle ?? "";
                 try { snap.SourceApp = session.SourceAppUserModelId ?? ""; } catch { }
 
                 var pb = session.GetPlaybackInfo();
@@ -168,21 +275,70 @@ public sealed class MediaService
             catch { }
         }
 
-        var prev = _state.Media;
-        _state.Media = snap;
-
-        bool trackChanged = snap.HasSession && !string.IsNullOrEmpty(snap.Title)
-            && prev.HasSession && snap.ArtKey != prev.ArtKey;
-        if (trackChanged)
+        long now = DateTime.UtcNow.Ticks;
+        bool good = snap.HasSession && !string.IsNullOrEmpty(snap.Title);
+        if (good)
         {
-            _state.SetAlert(new AlertInfo
+            _lastGood = snap;
+            _emptySinceTicks = 0;
+        }
+        else if (_lastGood != null)
+        {
+            if (_emptySinceTicks == 0) _emptySinceTicks = now;
+            if (!_skipHold && now - _emptySinceTicks < EmptyGraceTicks)
             {
-                Icon = "\uE8D6", // music
-                Title = snap.Title,
-                Subtitle = snap.Artist,
-                Accent = snap.ArtColor ?? (SKColor)(uint)_state.Settings.AccentArgb,
-                Image = snap.Art, // show album art when available
-            }, 4200);
+                // Probably mid-skip: keep the last track up and poll fast so the
+                // next one is picked up as soon as the player publishes it.
+                snap = _lastGood;
+                PollFast();
+            }
+            else
+            {
+                // The gap outlasted the grace period: playback really stopped.
+                _lastGood = null;
+                _lastTrackKey = "";
+            }
+        }
+
+        _state.Media = snap;
+        _skipHold = false;
+
+        if (good)
+        {
+            if (snap.ArtKey != _lastTrackKey)
+            {
+                _trackSeenTicks = now;
+                try { TrackChanged?.Invoke(snap); } catch { }
+            }
+            bool trackChanged = _lastTrackKey != "" && snap.ArtKey != _lastTrackKey;
+            _lastTrackKey = snap.ArtKey;
+            if (trackChanged)
+            {
+                _trackAlert = new AlertInfo
+                {
+                    Icon = "\uE8D6", // music
+                    Title = snap.Title,
+                    Subtitle = snap.Artist,
+                    Accent = snap.ArtColor ?? (SKColor)(uint)_state.Settings.AccentArgb,
+                    Image = snap.Art, // show album art when available
+                };
+                _trackAlertKey = snap.ArtKey;
+                _state.SetAlert(_trackAlert, 4200);
+            }
+
+            if (_lastArtKey != snap.ArtKey && now - _trackSeenTicks < ArtWaitTicks)
+            {
+                // Title changed but the player hasn't published the new artwork
+                // yet: keep polling fast so it swaps in quickly.
+                PollFast(2000);
+            }
+            else if (_trackAlert != null && _trackAlertKey == snap.ArtKey
+                     && snap.Art != null && !ReferenceEquals(_trackAlert.Image, snap.Art))
+            {
+                // The artwork arrived after the alert went up: patch it in.
+                _trackAlert.Image = snap.Art;
+                if (snap.ArtColor is { } c) _trackAlert.Accent = c;
+            }
         }
 
         _notify();
@@ -267,7 +423,7 @@ public sealed class MediaService
     {
         try
         {
-            var session = _manager?.GetCurrentSession();
+            var session = _picked;
             if (session == null) return;
 
             switch (action)
@@ -276,6 +432,8 @@ public sealed class MediaService
                 case "next": await session.TrySkipNextAsync(); break;
                 case "previous": await session.TrySkipPreviousAsync(); break;
             }
+            // Some players are slow to raise change events after a command.
+            PollFast(wakeNow: true);
         }
         catch { }
     }
@@ -289,7 +447,7 @@ public sealed class MediaService
     {
         try
         {
-            var session = _manager?.GetCurrentSession();
+            var session = _picked;
             if (session == null) return;
 
             double dur = _state.Media.DurationSec;
