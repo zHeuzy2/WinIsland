@@ -2,7 +2,7 @@ using SkiaSharp;
 
 namespace WinIsland;
 
-public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Tray, Settings }
+public enum ViewKind { Music, Timer, Camera, Tasks, Agenda, Monitor, Clipboard, Tray, Settings, Assistant }
 
 public sealed class MediaSnapshot
 {
@@ -265,6 +265,32 @@ public sealed class AppState
     public volatile bool Hovered;
     public volatile bool Pinned;
     public volatile bool ClickExpanded; // used when ExpandMode == Click
+
+    // A window (maximized, full screen) sits under the closed island, so it
+    // shrinks to a thin bar. PeekUntilTicks briefly shows it at full size
+    // anyway (track change), as UTC ticks.
+    public volatile bool Covered;
+    public long PeekUntilTicks;
+
+    // AI assistant: chat snapshot (swapped whole by AiService), the prompt
+    // field, the inline settings editor and which field has keyboard focus
+    // (null = none; "ai" = prompt, "ai.url" / "ai.model" / "ai.key" = settings).
+    // A focused field holds the island open until Esc or a click outside.
+    public volatile WinIsland.Services.AiSnapshot Ai = new();
+    public readonly TextField AiInput = new(8000, multiline: true);
+    public readonly TextField FieldEdit = new(600, multiline: false);
+    public volatile string? FocusId;
+    // A focused field keeps the island open only until this moment (UTC
+    // ticks); typing, sending and a running answer push it forward.
+    public long FocusHoldUntil;
+    // False when another app already owns the Alt+Space shortcut.
+    public volatile bool AiHotkeyOk = true;
+    // Models offered by the configured API (GET /models), and a status line
+    // ("Buscando modelos…", "12 modelos", or the error).
+    public volatile string[] AiModels = Array.Empty<string>();
+    public volatile string AiModelsStatus = "";
+    // Latest text on the clipboard (for the assistant's quick actions). UI thread.
+    public string ClipText = "";
     public ViewKind View = ViewKind.Music;
 
     // Pointer position in window-local physical pixels (UI thread only). Drives
@@ -312,7 +338,7 @@ public sealed class AppState
     /// configured expand mode (hover vs click), pin state and the composer.
     /// </summary>
     public bool IsExpanded(ExpandMode mode) =>
-        (mode == ExpandMode.Hover ? Hovered : ClickExpanded) || Pinned || Composer.Active || DropHover || Incoming != null;
+        (mode == ExpandMode.Hover ? Hovered : ClickExpanded) || Pinned || Composer.Active || DropHover || Incoming != null || (FocusId != null && DateTime.UtcNow.Ticks < Interlocked.Read(ref FocusHoldUntil));
 
     // File tray (UI thread). DropHover is set while files are dragged over the
     // island; DropX/DropY is the cursor in window-local physical pixels.

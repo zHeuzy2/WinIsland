@@ -52,6 +52,27 @@ public sealed class AppSettings
     public ExpandMode ExpandMode { get; set; } = ExpandMode.Click;
     public bool StartWithWindows { get; set; } = false;
 
+    /// <summary>Shrink the closed island to a thin bar while a window sits under it.</summary>
+    public bool ShrinkOverWindows { get; set; } = true;
+
+    // ---- AI assistant ----
+    public WinIsland.Services.AiProvider AiProvider { get; set; } = WinIsland.Services.AiProvider.Claude;
+    /// <summary>OpenAI-compatible base URL, e.g. https://api.openai.com/v1.</summary>
+    public string AiApiUrl { get; set; } = "";
+    public string AiApiModel { get; set; } = "";
+    /// <summary>API key encrypted with DPAPI for the current Windows user (base64).</summary>
+    public string AiApiKey { get; set; } = "";
+    /// <summary>Optional model for the CLIs (empty = the CLI's default).</summary>
+    public string AiClaudeModel { get; set; } = "";
+    public string AiCodexModel { get; set; } = "";
+    /// <summary>Global Alt+Space shortcut that opens the assistant.</summary>
+    public bool AiHotkey { get; set; } = true;
+    /// <summary>Chat route detected for <see cref="AiApiRouteUrl"/> (base URL, Anthropic or OpenAI format, Bearer key).</summary>
+    public string AiApiRouteUrl { get; set; } = "";
+    public string AiApiRouteBase { get; set; } = "";
+    public bool AiApiRouteAnthropic { get; set; }
+    public bool AiApiRouteBearer { get; set; }
+
     // Alert toggles — each can be silenced individually.
     public bool AlertVolume { get; set; } = true;
     public bool AlertBrightness { get; set; } = true;
@@ -99,7 +120,7 @@ public sealed class AppSettings
     public int SettingsVersion { get; set; }
 
     [JsonIgnore]
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     /// <summary>
     /// Which toggleable tabs show in the nav, in display order. Settings is
@@ -109,7 +130,7 @@ public sealed class AppSettings
     public List<ViewKind> EnabledTabs { get; set; } = new()
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
     };
 
     /// <summary>Checklist items shown in the Tasks tab.</summary>
@@ -132,7 +153,7 @@ public sealed class AppSettings
     public static readonly ViewKind[] ToggleableTabs =
     {
         ViewKind.Music, ViewKind.Timer, ViewKind.Tasks, ViewKind.Agenda,
-        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera,
+        ViewKind.Monitor, ViewKind.Clipboard, ViewKind.Tray, ViewKind.Camera, ViewKind.Assistant,
     };
 
     [JsonIgnore]
@@ -185,6 +206,11 @@ public sealed class AppSettings
             // v3 added the file tray tab.
             if (!EnabledTabs.Contains(ViewKind.Tray)) EnabledTabs.Add(ViewKind.Tray);
         }
+        if (SettingsVersion < 4)
+        {
+            // v4 added the AI assistant tab.
+            if (!EnabledTabs.Contains(ViewKind.Assistant)) EnabledTabs.Add(ViewKind.Assistant);
+        }
         EnabledTabs.Sort((x, y) =>
             Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
         SettingsVersion = CurrentVersion;
@@ -227,6 +253,54 @@ public static class Loc
         ["tab.monitor"] = "Sistema",
         ["tab.clipboard"] = "Copiados",
         ["tab.tray"] = "Bandeja",
+        ["tab.assistant"] = "Assistente",
+        ["ai.hello"] = "Como posso ajudar?",
+        ["ai.placeholder"] = "Pergunte qualquer coisa",
+        ["ai.thinking"] = "Pensando",
+        ["ai.copied"] = "Resposta copiada",
+        ["ai.copy"] = "Copiar",
+        ["ai.retry"] = "Tentar de novo",
+        ["ai.new"] = "Nova conversa",
+        ["ai.fromclip"] = "Da área de transferência",
+        ["ai.act.summarize"] = "Resumir",
+        ["ai.act.translate"] = "Traduzir",
+        ["ai.act.explain"] = "Explicar",
+        ["ai.prompt.summarize"] = "Resuma o texto abaixo em poucos tópicos curtos.",
+        ["ai.prompt.translate"] = "Traduza o texto abaixo. Se estiver em português, traduza para o inglês; se estiver em outro idioma, traduza para o português. Responda só com a tradução.",
+        ["ai.prompt.explain"] = "Explique o texto abaixo de forma simples e curta.",
+        ["ai.done"] = "Resposta pronta",
+        ["ai.failed"] = "O assistente falhou",
+        ["ai.err.empty"] = "A resposta veio vazia.",
+        ["ai.err.noclaude"] = "O Claude Code não foi encontrado neste PC. Instale com: winget install Anthropic.ClaudeCode",
+        ["ai.err.nocodex"] = "O Codex não foi encontrado neste PC. Instale com: winget install OpenAI.Codex",
+        ["ai.err.claudelogin"] = "O Claude Code não está conectado. Abra um terminal, rode claude e faça login.",
+        ["ai.err.codexlogin"] = "O Codex não conseguiu entrar na sua conta. Abra um terminal e rode codex login.",
+        ["ai.err.noapi"] = "Configure a URL e o modelo da API em Ajustes > Assistente.",
+        ["ai.err.badurl"] = "A URL da API é inválida. Use algo como https://api.openai.com/v1",
+        ["section.assistant"] = "Assistente",
+        ["ai.provider"] = "Usar",
+        ["ai.cli.found"] = "Instalado",
+        ["ai.cli.missing"] = "Não encontrado",
+        ["ai.url"] = "URL",
+        ["ai.model"] = "Modelo",
+        ["ai.key"] = "Chave",
+        ["ai.default"] = "Padrão",
+        ["ai.notset"] = "Definir",
+        ["ai.hotkey"] = "Atalho Alt+Espaço",
+        ["ai.hotkey.hint"] = "Alt+Espaço",
+        ["ai.choose"] = "Escolher",
+        ["ai.route.testing"] = "Testando a URL…",
+        ["ai.route.none"] = "Não achei uma rota de chat nessa URL (testei /v1/chat/completions e /v1/messages).",
+        ["ai.models.loading"] = "Buscando modelos…",
+        ["ai.models.count"] = "{0} modelos",
+        ["ai.models.none"] = "A API não listou nenhum modelo. Digite o nome e aperte Enter.",
+        ["ai.models.failed"] = "Não deu para listar os modelos",
+        ["ai.models.badjson"] = "resposta inesperada do /models",
+        ["ai.models.more"] = "e mais {0}: digite para filtrar",
+        ["ai.hotkey.busy"] = "Atalho em uso por outro app",
+        ["footer.ai.cli"] = "Usa o {0} instalado no PC, com o seu login, sem ferramentas: ele só conversa. Para trocar de conta, rode {1} no terminal.",
+        ["footer.ai.api"] = "Qualquer API compatível com a da OpenAI ou da Anthropic: o WinIsland testa a URL e descobre o formato. Ex.: OpenAI, Anthropic, OpenRouter, Groq, Gemini (…/v1beta/openai) ou Ollama local (http://localhost:11434/v1). A chave fica criptografada neste PC.",
+        ["ai.ok"] = "OK",
         ["tray.empty"] = "Arraste arquivos até a ilha para guardá-los aqui",
         ["tray.drop"] = "Solte para guardar na bandeja",
         ["tray.clear"] = "Limpar",
@@ -344,6 +418,8 @@ public static class Loc
         ["settings.testnotif"] = "Testar notificação",
         ["settings.expandmode"] = "Expandir ao",
         ["settings.startup"] = "Iniciar com o Windows",
+        ["settings.shrink"] = "Encolher sobre janelas",
+        ["footer.shrink"] = "Quando uma janela maximizada ou em tela cheia fica embaixo da ilha, ela vira uma barrinha fina para não cobrir as abas. Passe o mouse para ver de novo.",
         ["settings.alerts"] = "Alertas ativos",
         ["expandmode.Click"] = "Clique",
         ["expandmode.Hover"] = "Hover",
@@ -428,6 +504,54 @@ public static class Loc
         ["tab.monitor"] = "System",
         ["tab.clipboard"] = "Clipboard",
         ["tab.tray"] = "Tray",
+        ["tab.assistant"] = "Assistant",
+        ["ai.hello"] = "How can I help?",
+        ["ai.placeholder"] = "Ask anything",
+        ["ai.thinking"] = "Thinking",
+        ["ai.copied"] = "Answer copied",
+        ["ai.copy"] = "Copy",
+        ["ai.retry"] = "Try again",
+        ["ai.new"] = "New chat",
+        ["ai.fromclip"] = "From the clipboard",
+        ["ai.act.summarize"] = "Summarize",
+        ["ai.act.translate"] = "Translate",
+        ["ai.act.explain"] = "Explain",
+        ["ai.prompt.summarize"] = "Summarize the text below in a few short bullet points.",
+        ["ai.prompt.translate"] = "Translate the text below. If it's in English, translate it to Portuguese; otherwise translate it to English. Reply with the translation only.",
+        ["ai.prompt.explain"] = "Explain the text below simply and briefly.",
+        ["ai.done"] = "Answer ready",
+        ["ai.failed"] = "The assistant failed",
+        ["ai.err.empty"] = "The answer came back empty.",
+        ["ai.err.noclaude"] = "Claude Code isn't installed on this PC. Install it with: winget install Anthropic.ClaudeCode",
+        ["ai.err.nocodex"] = "Codex isn't installed on this PC. Install it with: winget install OpenAI.Codex",
+        ["ai.err.claudelogin"] = "Claude Code isn't signed in. Open a terminal, run claude and log in.",
+        ["ai.err.codexlogin"] = "Codex couldn't sign in to your account. Open a terminal and run codex login.",
+        ["ai.err.noapi"] = "Set the API URL and model in Settings > Assistant.",
+        ["ai.err.badurl"] = "The API URL is invalid. Use something like https://api.openai.com/v1",
+        ["section.assistant"] = "Assistant",
+        ["ai.provider"] = "Use",
+        ["ai.cli.found"] = "Installed",
+        ["ai.cli.missing"] = "Not found",
+        ["ai.url"] = "URL",
+        ["ai.model"] = "Model",
+        ["ai.key"] = "Key",
+        ["ai.default"] = "Default",
+        ["ai.notset"] = "Set",
+        ["ai.hotkey"] = "Alt+Space shortcut",
+        ["ai.hotkey.hint"] = "Alt+Space",
+        ["ai.choose"] = "Choose",
+        ["ai.route.testing"] = "Testing the URL…",
+        ["ai.route.none"] = "Couldn't find a chat route at this URL (tried /v1/chat/completions and /v1/messages).",
+        ["ai.models.loading"] = "Loading models…",
+        ["ai.models.count"] = "{0} models",
+        ["ai.models.none"] = "The API listed no models. Type the name and press Enter.",
+        ["ai.models.failed"] = "Couldn't list the models",
+        ["ai.models.badjson"] = "unexpected /models response",
+        ["ai.models.more"] = "and {0} more: type to filter",
+        ["ai.hotkey.busy"] = "Shortcut taken by another app",
+        ["footer.ai.cli"] = "Uses the {0} installed on this PC, with your login and no tools: it only chats. To switch accounts, run {1} in a terminal.",
+        ["footer.ai.api"] = "Any OpenAI- or Anthropic-compatible API: WinIsland tests the URL and finds the format. E.g. OpenAI, Anthropic, OpenRouter, Groq, Gemini (…/v1beta/openai) or a local Ollama (http://localhost:11434/v1). The key is stored encrypted on this PC.",
+        ["ai.ok"] = "OK",
         ["tray.empty"] = "Drag files onto the island to keep them here",
         ["tray.drop"] = "Drop to keep on the tray",
         ["tray.clear"] = "Clear",
@@ -545,6 +669,8 @@ public static class Loc
         ["settings.testnotif"] = "Test notification",
         ["settings.expandmode"] = "Expand on",
         ["settings.startup"] = "Start with Windows",
+        ["settings.shrink"] = "Shrink over windows",
+        ["footer.shrink"] = "When a maximized or full-screen window sits under the island, it becomes a thin bar so it doesn't cover your tabs. Hover it to bring it back.",
         ["settings.alerts"] = "Active alerts",
         ["expandmode.Click"] = "Click",
         ["expandmode.Hover"] = "Hover",

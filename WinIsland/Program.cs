@@ -66,6 +66,9 @@ internal sealed class IslandApp : IIslandActions
     private LyricsService _lyrics = null!;
     private MicService _mic = null!;
     private DownloadService _downloads = null!;
+    private AiService _ai = null!;
+    private const int AiHotkeyId = 0xA1;
+    private bool _aiHotkeyRegistered;
     private bool _clipListener;
 
     // GitHub update state. _pendingUpdate is set from a background task and read
@@ -77,6 +80,12 @@ internal sealed class IslandApp : IIslandActions
     private readonly Spring _sw = new(220, 24);
     private readonly Spring _sh = new(220, 24);
     private readonly Spring _sExp = new(200, 26);
+    private readonly Spring _sTop = new(220, 24); // pill top inside the window (floating minimal bar hugs the edge)
+
+    // Shrinks the closed island while a window sits under it (minimal mode).
+    private CoverDetector? _cover;
+    private double _coverCheckedAt = -1;
+    private const double CoverCheckSec = 0.12;
 
     private readonly List<HitRegion> _regions = new();
     private HitRegion? _drag;
@@ -192,6 +201,11 @@ internal sealed class IslandApp : IIslandActions
         _calendar = new CalendarService(_state, notify);
         _lyrics = new LyricsService(_state, notify);
         _media.TrackChanged += _lyrics.OnTrackChanged;
+        // Over a window the island is a thin bar; a new song shows it for a moment.
+        _media.TrackChanged += _ => RunOnUi(() =>
+        {
+            if (_state.Covered) _state.PeekUntilTicks = DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(4).Ticks;
+        });
         _mic = new MicService(_state, notify);
         _downloads = new DownloadService(_state, notify);
         _state.Tray = new TrayStore(notify);
@@ -204,12 +218,12 @@ internal sealed class IslandApp : IIslandActions
         {
             if (ClipboardHistory.WriteToClipboard(_hwnd, text)) _state.ShowToast("\uE8C8", Loc.T("qs.textcopied"));
         });
-        _dropTarget = new IslandDropTarget(_hwnd, OnDropEnter, OnDropOver, OnDropLeave, OnDrop);
-        DragDropNative.RegisterDragDrop(_hwnd, _dropTarget);
+        _dropTarget = new IslandDropTarget(_hwnd, OnDropEnter, OnDropOver, OnDropLeave, OnDrop);        DragDropNative.RegisterDragDrop(_hwnd, _dropTarget);
         _state.Clipboard.SetPersist(_state.Settings.ClipboardPersist);
 
         BuildSurface();
         ShowWindow(_hwnd, SW_SHOWNOACTIVATE);
+        _cover = new CoverDetector(_hwnd);
 
         AddTrayIcon();
 
@@ -228,7 +242,30 @@ internal sealed class IslandApp : IIslandActions
 
         // Clipboard history: the OS posts WM_CLIPBOARDUPDATE on every change.
         _clipListener = AddClipboardFormatListener(_hwnd);
+        _state.ClipText = ClipPreview();
 
+        // AI assistant: answers that finish while the island is closed get an alert.
+        _ai = new AiService(_state, notify);
+        _ai.RouteDetected += (url, route) => RunOnUi(() =>
+        {
+            var st = _state.Settings;
+            if (st.AiApiUrl != url) return;
+            st.AiApiRouteUrl = url;
+            st.AiApiRouteBase = route.Base;
+            st.AiApiRouteAnthropic = route.Anthropic;
+            st.AiApiRouteBearer = route.Bearer;
+            st.Save();
+            ErrorLog.Info("assistant", $"route {route.ChatUrl} (bearer={route.Bearer})");
+        });
+        _ai.Finished += answer => RunOnUi(() =>
+        {
+            bool watching = _state.IsExpanded(_state.Settings.ExpandMode) && _state.View == ViewKind.Assistant;
+            if (watching) return;
+            if (answer == null) ShowAlert("\uE783", Loc.T("ai.failed"), null, 4000);
+            else ShowAlert("\uE99A", Loc.T("ai.done"), OneLinePreview(answer), 6000);
+        });
+        RegisterAiHotkey();
+        if (_state.Settings.AiProvider == AiProvider.Api) _ai.RefreshModels();
         // Keep the Run-key registration in sync with the persisted preference
         // (e.g. if the exe moved since last launch).
         SyncStartupRegistration();
@@ -496,6 +533,27 @@ internal sealed class IslandApp : IIslandActions
         var (cw, ch) = TargetSize();
         _sw.Value = _sw.Target = cw;
         _sh.Value = _sh.Target = ch;
+        _sTop.Value = _sTop.Target = TargetTop();
+        if (_cover != null) _cover.Dirty = true;
+    }
+
+    /// <summary>Pill top inside the window: the floating minimal bar moves up to the edge.</summary>
+    private float TargetTop() =>
+        Layout.MinimalOn(_state) && !Layout.Attached(_state) ? 0 : Layout.Top(_state) * _scale;
+
+    /// <summary>Where the closed island sits on screen (physical px), for the cover check.</summary>
+    private RECT CompactBand()
+    {
+        var (cw, ch) = Layout.Compact(_state);
+        float half = cw * _scale / 2f;
+        int top = _winY + (int)(Layout.Top(_state) * _scale);
+        return new RECT
+        {
+            left = _winX + (int)(_pw / 2f - half),
+            right = _winX + (int)Math.Ceiling(_pw / 2f + half),
+            top = top,
+            bottom = top + (int)Math.Ceiling(ch * _scale),
+        };
     }
 
     private (float w, float h) TargetSize()
@@ -505,6 +563,12 @@ internal sealed class IslandApp : IIslandActions
         {
             var (ew, eh) = Layout.Expanded(_state);
             return (ew * _scale, eh * _scale);
+        }
+
+        if (Layout.MinimalOn(_state))
+        {
+            var (mw, mh) = Layout.Minimal(_state);
+            return (mw * _scale, mh * _scale);
         }
 
         var (cw, ch) = Layout.Compact(_state);
@@ -543,29 +607,49 @@ internal sealed class IslandApp : IIslandActions
             last = now;
             if (dt > 0.05) dt = 0.05;
 
+            // Is a window under the island? Re-checked when windows move, at most
+            // every CoverCheckSec.
+            if (_cover != null && _cover.Dirty && now - _coverCheckedAt >= CoverCheckSec)
+            {
+                _coverCheckedAt = now;
+                bool covered = _cover.Check(CompactBand());
+                if (covered != _state.Covered) { _state.Covered = covered; _needsRender = true; }
+            }
+
+            // A focused text field: a running answer keeps the island open;
+            // once it closes (hold over, click outside) the focus goes too.
+            if (_state.FocusId == "ai" && _state.Ai.Busy) HoldFocus();
+            if (_state.FocusId != null && !_state.IsExpanded(_state.Settings.ExpandMode))
+            {
+                _state.FocusId = null;
+                _needsRender = true;
+            }
+
             var (tw, th) = TargetSize();
             _sw.Target = tw; _sh.Target = th;
+            _sTop.Target = TargetTop();
             bool expanded = _state.IsExpanded(_state.Settings.ExpandMode);
             _sExp.Target = expanded ? 1 : 0;
 
             // Install/remove the keyboard hook to match the composer's lifetime.
             // Doing it here (on the loop thread) keeps it out of the hook callback.
-            if (_state.Composer.Active && _kbHook == IntPtr.Zero) InstallKeyboardHook();
-            else if (!_state.Composer.Active && _kbHook != IntPtr.Zero) RemoveKeyboardHook();
+            if ((_state.Composer.Active || _state.FocusId != null) && _kbHook == IntPtr.Zero) InstallKeyboardHook();
+            else if (!_state.Composer.Active && _state.FocusId == null && _kbHook != IntPtr.Zero) RemoveKeyboardHook();
 
             // In click mode, a global mouse hook lets a click outside the pill
             // collapse the island. Only needed while click-expanded and unpinned.
             // The hook lives on its own thread, so we drive it by a wanted flag
             // rather than reading _mouseHook (which that thread owns).
-            bool wantMouseHook = _state.Settings.ExpandMode == ExpandMode.Click
-                && _state.ClickExpanded && !_state.Pinned;
+            bool wantMouseHook = ((_state.Settings.ExpandMode == ExpandMode.Click && _state.ClickExpanded)
+                || _state.FocusId != null) && !_state.Pinned;
             if (wantMouseHook && !_mouseHookWanted) InstallMouseHook();
             else if (!wantMouseHook && _mouseHookWanted) RemoveMouseHook();
 
             // Auto-collapse a click-expanded panel after it sits idle. Paused
             // while the cursor is over the panel; pinned/composer keep it open.
             bool clickIdleEligible = _state.Settings.ExpandMode == ExpandMode.Click
-                && _state.ClickExpanded && !_state.Pinned && !_state.Composer.Active;
+                && _state.ClickExpanded && !_state.Pinned && !_state.Composer.Active
+                && (_state.FocusId == null || DateTime.UtcNow.Ticks >= Interlocked.Read(ref _state.FocusHoldUntil));
             if (clickIdleEligible && !_state.Hovered)
             {
                 long nowTicks = DateTime.UtcNow.Ticks;
@@ -587,6 +671,7 @@ internal sealed class IslandApp : IIslandActions
             anim |= _sw.Step(dt);
             anim |= _sh.Step(dt);
             anim |= _sExp.Step(dt);
+            anim |= _sTop.Step(dt);
 
             // Vsync-rate frames only while something is actually moving. Static
             // states (open panel, playing music, alerts) sleep until input, a
@@ -618,6 +703,15 @@ internal sealed class IslandApp : IIslandActions
                     if (toastLeft > 0) wake = Math.Min(wake, toastLeft + 0.01);
                 }
                 if (_clickIdleSinceTicks != 0) wake = Math.Min(wake, 0.25); // auto-collapse countdown
+                if (_state.FocusId != null)
+                {
+                    long holdLeft = Interlocked.Read(ref _state.FocusHoldUntil) - DateTime.UtcNow.Ticks;
+                    if (holdLeft > 0) wake = Math.Min(wake, holdLeft / 1e7 + 0.01);
+                }
+                if (_cover != null && _cover.Dirty)
+                    wake = Math.Min(wake, Math.Max(0.005, _coverCheckedAt + CoverCheckSec - now));
+                long peekLeft = _state.PeekUntilTicks - DateTime.UtcNow.Ticks;
+                if (peekLeft > 0) wake = Math.Min(wake, peekLeft / 1e7 + 0.01);
 
                 uint timeout = double.IsInfinity(wake) ? INFINITE : (uint)Math.Clamp(wake * 1000, 1, 3_600_000);
                 if (MsgWaitForMultipleObjects(0, IntPtr.Zero, false, timeout, QS_ALLINPUT) == WAIT_TIMEOUT)
@@ -647,6 +741,9 @@ internal sealed class IslandApp : IIslandActions
                 float lx = LoWord(lParam) - _winX;
                 float ly = HiWord(lParam) - _winY;
                 bool inside = lx >= _pillL && lx <= _pillR && ly >= _pillT && ly <= _pillB;
+                // The thin minimal bar gets a slightly larger hover target.
+                if (!inside && Layout.MinimalOn(_state))
+                    inside = lx >= _pillL - 10 * _scale && lx <= _pillR + 10 * _scale && ly >= 0 && ly <= _pillB + 5 * _scale;
                 return inside ? new IntPtr(HTCLIENT) : new IntPtr(HTTRANSPARENT);
             }
 
@@ -738,6 +835,7 @@ internal sealed class IslandApp : IIslandActions
                 return IntPtr.Zero;
 
             case WM_CLIPBOARDUPDATE:
+                if (_state.Settings.EnabledTabs.Contains(ViewKind.Assistant)) _state.ClipText = ClipPreview();
                 if (_state.Settings.EnabledTabs.Contains(ViewKind.Clipboard)
                     && _state.Clipboard.CaptureFromClipboard(hWnd))
                     _needsRender = true;
@@ -865,7 +963,12 @@ internal sealed class IslandApp : IIslandActions
                     ShowTrayMenu();
                 return IntPtr.Zero;
 
+            case WM_HOTKEY:
+                if ((int)wParam == AiHotkeyId) ToggleAssistant();
+                return IntPtr.Zero;
+
             case WM_DESTROY:
+                if (_aiHotkeyRegistered) UnregisterHotKey(hWnd, AiHotkeyId);
                 if (_clipListener) RemoveClipboardFormatListener(hWnd);
                 RemoveTrayIcon();
                 PostQuitMessage(0);
@@ -881,7 +984,7 @@ internal sealed class IslandApp : IIslandActions
         float w = (float)_sw.Value;
         float h = (float)_sh.Value;
         float cx = _pw / 2f;
-        float top = Layout.Top(_state) * _scale;
+        float top = (float)_sTop.Value;
         var rect = new SKRect(cx - w / 2f, top, cx + w / 2f, top + h);
 
         _pillL = rect.Left; _pillT = rect.Top; _pillR = rect.Right; _pillB = rect.Bottom;
@@ -992,6 +1095,7 @@ internal sealed class IslandApp : IIslandActions
     {
         // Leaving the Tasks tab discards an open composer.
         if (_state.Composer.Active && view != ViewKind.Tasks) _state.Composer.Close();
+        if (view != _state.View) _state.FocusId = null;
         _state.View = view;
         _needsRender = true;
         UpdateCamera();
@@ -1012,6 +1116,7 @@ internal sealed class IslandApp : IIslandActions
         _state.Settings.Position = side;
         _state.Settings.Save();
         _winX = ComputeWinX(GetSystemMetrics(SM_CXSCREEN));
+        if (_cover != null) _cover.Dirty = true;
         _needsRender = true;
     }
 
@@ -1021,6 +1126,7 @@ internal sealed class IslandApp : IIslandActions
         _state.Settings.Save();
         _winY = Layout.Attached(_state) ? 0 : (int)(4 * _scale);
         ApplySpringFeel();
+        if (_cover != null) _cover.Dirty = true;
         _needsRender = true;
     }
 
@@ -1290,6 +1396,13 @@ internal sealed class IslandApp : IIslandActions
         _state.Settings.Save();
         _state.LyricsScroll = 0;
         _state.LyricsScrollTicks = 0;
+        _needsRender = true;
+    }
+
+    public void SetShrinkOverWindows(bool enabled)
+    {
+        _state.Settings.ShrinkOverWindows = enabled;
+        _state.Settings.Save();
         _needsRender = true;
     }
 
@@ -1696,8 +1809,8 @@ internal sealed class IslandApp : IIslandActions
     private IntPtr MouseHook(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && (uint)wParam == WM_LBUTTONDOWN
-            && _state.Settings.ExpandMode == ExpandMode.Click
-            && _state.ClickExpanded && !_state.Pinned)
+            && (((_state.Settings.ExpandMode == ExpandMode.Click && _state.ClickExpanded) || _state.FocusId != null))
+            && !_state.Pinned)
         {
             var ms = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             // Coordinates are screen-space; the pill lives at (_winX,_winY) with
@@ -1710,6 +1823,7 @@ internal sealed class IslandApp : IIslandActions
                 // Collapse on the next loop turn. Don't swallow the click so the
                 // user's click still lands on whatever is underneath.
                 _state.ClickExpanded = false;
+                _state.FocusId = null;
                 _needsRender = true;
                 PostMessage(_hwnd, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
                 UpdateCamera();
@@ -1720,17 +1834,19 @@ internal sealed class IslandApp : IIslandActions
 
     private IntPtr KeyboardHook(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && _state.Composer.Active)
+        if (nCode >= 0 && (_state.Composer.Active || _state.FocusId != null))
         {
             uint msg = (uint)wParam;
             var kb = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
             int vk = (int)kb.vkCode;
             bool isModifier = vk is VK_SHIFT or VK_CONTROL or VK_MENU or VK_CAPITAL
-                or VK_LWIN or VK_RWIN;
+                or VK_LWIN or VK_RWIN
+                or VK_LSHIFT or VK_RSHIFT or VK_LCONTROL or VK_RCONTROL or VK_LMENU or VK_RMENU;
 
             // Let system shortcuts through (Alt+Tab, Win combos, Alt+F4) so the
-            // user is never trapped in the composer.
-            bool systemCombo = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0
+            // user is never trapped in the composer. Only the left Alt counts:
+            // the right one is AltGr, which types characters (/ ? ° on ABNT2).
+            bool systemCombo = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0
                 || (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0
                 || (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
 
@@ -1738,7 +1854,7 @@ internal sealed class IslandApp : IIslandActions
             {
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
                 {
-                    if (!isModifier && HandleComposerKey(kb))
+                    if (!isModifier && (_state.FocusId != null ? HandleFieldKey(kb) : HandleComposerKey(kb)))
                     {
                         _needsRender = true;
                         PostMessage(_hwnd, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
@@ -1756,12 +1872,16 @@ internal sealed class IslandApp : IIslandActions
         return CallNextHookEx(_kbHook, nCode, wParam, lParam);
     }
 
+    /// <summary>Ctrl held for a shortcut (AltGr also reports Ctrl, but types characters).</summary>
+    private static bool CtrlDown() =>
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 && (GetAsyncKeyState(VK_RMENU) & 0x8000) == 0;
+
     /// <summary>Returns true when the key was consumed by the composer.</summary>
     private bool HandleComposerKey(KBDLLHOOKSTRUCT kb)
     {
         var comp = _state.Composer;
         int vk = (int)kb.vkCode;
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool ctrl = CtrlDown();
 
         switch (vk)
         {
@@ -1845,6 +1965,242 @@ internal sealed class IslandApp : IIslandActions
         }
 
         _state.Settings.Save();
+        _needsRender = true;
+    }
+
+    // ---- AI assistant ----
+
+    private void RegisterAiHotkey()
+    {
+        if (_aiHotkeyRegistered) { UnregisterHotKey(_hwnd, AiHotkeyId); _aiHotkeyRegistered = false; }
+        _state.AiHotkeyOk = true;
+        if (!_state.Settings.AiHotkey) return;
+        _aiHotkeyRegistered = RegisterHotKey(_hwnd, AiHotkeyId, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+        _state.AiHotkeyOk = _aiHotkeyRegistered;
+        if (!_aiHotkeyRegistered) ErrorLog.Info("assistant", "Alt+Space is taken by another app");
+    }
+
+    /// <summary>Alt+Space: open the assistant with the prompt focused, or close it.</summary>
+    private void ToggleAssistant()
+    {
+        if (!_state.Settings.EnabledTabs.Contains(ViewKind.Assistant)) return;
+        bool open = _state.FocusId == "ai" && _state.View == ViewKind.Assistant
+            && _state.IsExpanded(_state.Settings.ExpandMode);
+        if (open)
+        {
+            _state.FocusId = null;
+            _state.ClickExpanded = false;
+        }
+        else
+        {
+            SelectView(ViewKind.Assistant);
+            if (_state.Settings.ExpandMode == ExpandMode.Click) _state.ClickExpanded = true;
+            _state.FocusId = "ai";
+            HoldFocus();
+        }
+        _needsRender = true;
+        UpdateCamera();
+    }
+
+    private string ClipPreview()
+    {
+        string s = GetClipboardText();
+        return s.Length > 12000 ? s[..12000] : s;
+    }
+
+    private static string OneLinePreview(string s)
+    {
+        s = string.Join(" ", s.Replace('\r', ' ').Replace('\n', ' ').Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        s = s.Replace("**", "").Replace("`", "").Replace("# ", "");
+        return s.Length > 90 ? s[..90] + "…" : s;
+    }
+
+    /// <summary>Keys for the focused text field (assistant prompt or a settings value).</summary>
+    private bool HandleFieldKey(KBDLLHOOKSTRUCT kb)
+    {
+        string? id = _state.FocusId;
+        if (id == null) return false;
+        bool prompt = id == "ai";
+        HoldFocus();
+        var f = prompt ? _state.AiInput : _state.FieldEdit;
+        int vk = (int)kb.vkCode;
+        bool ctrl = CtrlDown();
+        bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+        switch (vk)
+        {
+            case VK_RETURN:
+                if (prompt) { if (shift) f.Insert("\n"); else AiSend(); }
+                else CommitField();
+                return true;
+            case VK_ESCAPE:
+                _state.FocusId = null;
+                if (prompt) _state.ClickExpanded = false; // Esc closes the assistant
+                return true;
+            case VK_BACK: f.Backspace(ctrl); return true;
+            case VK_DELETE: f.DeleteForward(); return true;
+            case VK_LEFT: f.MoveCaret(-1); return true;
+            case VK_RIGHT: f.MoveCaret(1); return true;
+            case VK_HOME: f.Home(); return true;
+            case VK_END: f.End(); return true;
+            case VK_UP:
+            case VK_DOWN:
+                if (prompt) ScrollView(ViewKind.Assistant, (vk == VK_UP ? -48 : 48) * _scale);
+                return true;
+        }
+
+        if (ctrl)
+        {
+            if (vk == VK_KEY_V) f.Insert(GetClipboardText());
+            return true;
+        }
+
+        string s = TranslateKey(kb);
+        if (!string.IsNullOrEmpty(s)) f.Insert(s);
+        return true;
+    }
+
+    public void AiFocusInput()
+    {
+        if (_state.Composer.Active) _state.Composer.Close();
+        _state.FocusId = "ai";
+        HoldFocus();
+        _needsRender = true;
+    }
+
+    /// <summary>Keeps the island open for the focused field a few more seconds.</summary>
+    private void HoldFocus() =>
+        Interlocked.Exchange(ref _state.FocusHoldUntil, DateTime.UtcNow.Ticks + FocusHoldTicks);
+
+    private const long FocusHoldTicks = 6 * TimeSpan.TicksPerSecond;
+
+    public void AiSend()
+    {
+        string text = _state.AiInput.Text.Trim();
+        if (text.Length == 0 || _state.Ai.Busy) return;
+        _state.AiInput.Clear();
+        _ai.Send(text);
+        HoldFocus();
+        _needsRender = true;
+    }
+
+    public void AiStop() { _ai.Cancel(); _needsRender = true; }
+
+    public void AiNewChat()
+    {
+        _ai.NewChat();
+        _state.AiInput.Clear();
+        _state.Scroll[(int)ViewKind.Assistant] = 0;
+        _needsRender = true;
+    }
+
+    public void AiRetry() { _ai.Retry(); _needsRender = true; }
+
+    public void AiQuickAction(string kind)
+    {
+        if (_state.Ai.Busy) return;
+        string clip = GetClipboardText().Trim();
+        if (clip.Length == 0) return;
+        if (clip.Length > 12000) clip = clip[..12000];
+        string prompt = Loc.T("ai.prompt." + kind) + "\n\n\"\"\"\n" + clip + "\n\"\"\"";
+        string preview = OneLinePreview(clip);
+        if (preview.Length > 60) preview = preview[..60] + "…";
+        _ai.Send(prompt, Loc.T("ai.act." + kind) + ": \u201C" + preview + "\u201D");
+        _state.FocusId = "ai";
+        HoldFocus();
+        _needsRender = true;
+    }
+
+    public void AiCopy(string text)
+    {
+        if (ClipboardHistory.WriteToClipboard(_hwnd, text)) _state.ShowToast("\uE8C8", Loc.T("ai.copied"));
+        _needsRender = true;
+    }
+
+    public void SetAiProvider(AiProvider provider)
+    {
+        _state.Settings.AiProvider = provider;
+        _state.Settings.Save();
+        if (_state.FocusId != null && _state.FocusId != "ai") _state.FocusId = null;
+        if (provider == AiProvider.Api && _state.AiModels.Length == 0) _ai.RefreshModels();
+        _needsRender = true;
+    }
+
+    public void SetAiHotkey(bool enabled)
+    {
+        _state.Settings.AiHotkey = enabled;
+        _state.Settings.Save();
+        RegisterAiHotkey();
+        _needsRender = true;
+    }
+
+    public void BeginEditField(string id)
+    {
+        var st = _state.Settings;
+        string value = id switch
+        {
+            "ai.url" => st.AiApiUrl,
+            "ai.model" => st.AiProvider switch
+            {
+                AiProvider.Claude => st.AiClaudeModel,
+                AiProvider.Codex => st.AiCodexModel,
+                _ => st.AiApiModel,
+            },
+            _ => "", // the key is never shown again; typing replaces it
+        };
+        _state.FieldEdit.Set(value);
+        _state.FocusId = id;
+        HoldFocus();
+        // Opening the model picker with nothing listed yet: try again.
+        if (id == "ai.model" && st.AiProvider == AiProvider.Api && _state.AiModels.Length == 0) _ai.RefreshModels();
+        _needsRender = true;
+    }
+
+    public void CommitField()
+    {
+        string? id = _state.FocusId;
+        if (id == null || id == "ai") return;
+        var st = _state.Settings;
+        string v = _state.FieldEdit.Text.Trim();
+        switch (id)
+        {
+            case "ai.url": st.AiApiUrl = v; break;
+            case "ai.model":
+                if (st.AiProvider == AiProvider.Claude) st.AiClaudeModel = v;
+                else if (st.AiProvider == AiProvider.Codex) st.AiCodexModel = v;
+                else
+                {
+                    // A partial name that matches a single listed model picks it.
+                    var models = _state.AiModels;
+                    if (v.Length > 0 && !models.Contains(v))
+                    {
+                        var hits = models.Where(m => m.Contains(v, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                        if (hits.Length == 1) v = hits[0];
+                    }
+                    st.AiApiModel = v;
+                }
+                break;
+            case "ai.key": st.AiApiKey = AiService.ProtectKey(v); break;
+        }
+        st.Save();
+        _state.FieldEdit.Clear();
+        _state.FocusId = null;
+        // A new address or key: find its route again and list the models.
+        if (id is "ai.url" or "ai.key")
+        {
+            st.AiApiRouteUrl = "";
+            st.Save();
+            _ai.RefreshModels();
+        }
+        _needsRender = true;
+    }
+
+    public void PickModel(string id)
+    {
+        _state.Settings.AiApiModel = id;
+        _state.Settings.Save();
+        _state.FieldEdit.Clear();
+        _state.FocusId = null;
         _needsRender = true;
     }
 

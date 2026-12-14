@@ -62,7 +62,7 @@ internal static class Snapshot
         var renderer = new Renderer(state, new NoopActions());
 
         double clock = 0;
-        void Shot(string name, bool expanded, float morph = -1, Action? change = null, int after = 0)
+        void Shot(string name, bool expanded, float morph = -1, Action? change = null, int after = 0, float shrink = 0)
         {
             int pw = (int)(Layout.WinW * Scale), ph = (int)(Layout.WinH * Scale);
             using var surface = SKSurface.Create(new SKImageInfo(pw, ph, SKColorType.Bgra8888, SKAlphaType.Premul));
@@ -70,6 +70,12 @@ internal static class Snapshot
             var (ew, eh) = Layout.Expanded(state);
             float e = morph >= 0 ? morph : (expanded ? 1f : 0f);
             float w = (cw + (ew - cw) * e) * Scale, h = (ch + (eh - ch) * e) * Scale;
+            if (shrink > 0)
+            {
+                var (mw, mh) = Layout.Minimal(state);
+                w = (cw + (mw - cw) * shrink) * Scale;
+                h = (ch + (mh - ch) * shrink) * Scale;
+            }
             float cx = pw / 2f, top = Layout.Top(state) * Scale;
             var rect = new SKRect(cx - w / 2, top, cx + w / 2, top + h);
 
@@ -280,10 +286,52 @@ internal static class Snapshot
         state.MediaSeenApps = Array.Empty<string>();
         state.Scroll[(int)ViewKind.Settings] = 0;
 
+        // ---- assistant ----
+        state.View = ViewKind.Assistant;
+        state.ClipText = "The James Webb Space Telescope captured new images of a distant galaxy cluster.";
+        Shot("assistant-empty", true);
+        var msgs = new[]
+        {
+            new WinIsland.Services.AiMessage(true, "Como faço pra listar arquivos grandes no PowerShell?"),
+            new WinIsland.Services.AiMessage(false, "Use o **Get-ChildItem** com `-Recurse` e ordene pelo tamanho:\n\n```powershell\nGet-ChildItem -Recurse -File |\n  Sort-Object Length -Descending |\n  Select-Object -First 10 Name, Length\n```\n\n- `-File` ignora pastas\n- `-First 10` mostra os *10 maiores*\n\nVeja também [a documentação](https://learn.microsoft.com)."),
+            new WinIsland.Services.AiMessage(true, "Valeu! E pra apagar os temporários?"),
+        };
+        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Thinking };
+        Shot("assistant-thinking", true);
+        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Streaming,
+            Partial = "## Temporários\n\n1. Abra **Configurações > Sistema > Armazenamento**\n2. Clique em Arquivos temporários e marque o que quer apagar" };
+        Shot("assistant-streaming", true);
+        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Error,
+            Error = "O Claude Code não está conectado. Abra um terminal, rode claude e faça login." };
+        Shot("assistant-error", true);
+        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs[..2] };
+        state.FocusId = "ai";
+        state.AiInput.Set("Explica a diferença entre Sort-Object e Sort, e quando usar cada um deles no dia a dia");
+        Shot("assistant-typing", true);
+        state.FocusId = null;
+        state.AiInput.Clear();
+        state.Ai = new WinIsland.Services.AiSnapshot();
+
+        state.View = ViewKind.Settings;
+        state.Scroll[(int)ViewKind.Settings] = 470 * Scale;
+        Shot("settings-assistant", true);
+        state.Settings.AiProvider = WinIsland.Services.AiProvider.Api;
+        state.Settings.AiApiUrl = "https://openrouter.ai/api/v1";
+        state.FocusId = "ai.model";
+        state.FieldEdit.Set("gpt");
+        state.AiModels = new[] { "anthropic/claude-sonnet", "openai/gpt-4o", "openai/gpt-4o-mini", "openai/gpt-4.1", "openai/gpt-4.1-mini", "openai/gpt-5", "openai/gpt-5-mini", "openai/gpt-oss-120b" };
+        state.Settings.AiApiModel = "openai/gpt-4o-mini";
+        Shot("settings-assistant-api", true);
+        state.FocusId = null;
+        state.Settings.AiProvider = WinIsland.Services.AiProvider.Claude;
+        state.Scroll[(int)ViewKind.Settings] = 0;
+
         state.View = ViewKind.Music;
         Shot("morph-35", false, 0.35f);
         Shot("morph-70", false, 0.7f);
         Shot("compact-music", false);
+        Shot("minimal-50", false, shrink: 0.5f);
+        Shot("minimal", false, shrink: 1f);
 
         var media = state.Media;
         var cal = state.Calendar;
@@ -429,6 +477,7 @@ internal static class Snapshot
         public void UpdateAction() { }
         public void ToggleLyrics() { }
         public void SetCompactLyrics(bool enabled) { }
+    public void SetShrinkOverWindows(bool enabled) { }
         public void InstallBrowserExtension() { }
         public void ToggleMediaApp(string aumid) { }
         public void OpenTrayItem(TrayItem item) { }
@@ -440,5 +489,17 @@ internal static class Snapshot
         public void CancelSendPick() { }
         public void CancelTransfer() { }
         public void AnswerIncoming(bool accept) { }
+    public void AiFocusInput() { }
+    public void AiSend() { }
+    public void AiStop() { }
+    public void AiNewChat() { }
+    public void AiRetry() { }
+    public void AiQuickAction(string kind) { }
+    public void AiCopy(string text) { }
+    public void SetAiProvider(WinIsland.Services.AiProvider provider) { }
+    public void SetAiHotkey(bool enabled) { }
+    public void BeginEditField(string id) { }
+    public void CommitField() { }
+    public void PickModel(string id) { }
     }
 }

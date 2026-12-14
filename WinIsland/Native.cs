@@ -62,6 +62,21 @@ internal static class Native
     public const int VK_DOWN = 0x28;
     public const int VK_DELETE = 0x2E;
     public const int VK_KEY_V = 0x56;
+    // Low-level hooks report the left/right variants, never VK_SHIFT/VK_CONTROL/VK_MENU.
+    public const int VK_LSHIFT = 0xA0, VK_RSHIFT = 0xA1, VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3,
+        VK_LMENU = 0xA4, VK_RMENU = 0xA5;
+    public const int VK_SPACE = 0x20;
+
+    // ---- global hotkey (assistant) ----
+    public const uint WM_HOTKEY = 0x0312;
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_NOREPEAT = 0x4000;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll")]
+    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
     public const int VK_LWIN = 0x5B;
     public const int VK_RWIN = 0x5C;
 

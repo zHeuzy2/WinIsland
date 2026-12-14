@@ -69,6 +69,7 @@ public interface IIslandActions
     void UpdateAction();
     void ToggleLyrics();
     void SetCompactLyrics(bool enabled);
+    void SetShrinkOverWindows(bool enabled);
     void InstallBrowserExtension();
     void ToggleMediaApp(string aumid);
     void OpenTrayItem(TrayItem item);
@@ -80,6 +81,18 @@ public interface IIslandActions
     void CancelSendPick();
     void CancelTransfer();
     void AnswerIncoming(bool accept);
+    void AiFocusInput();
+    void AiSend();
+    void AiStop();
+    void AiNewChat();
+    void AiRetry();
+    void AiQuickAction(string kind);
+    void AiCopy(string text);
+    void SetAiProvider(WinIsland.Services.AiProvider provider);
+    void SetAiHotkey(bool enabled);
+    void BeginEditField(string id);
+    void CommitField();
+    void PickModel(string id);
 }
 
 /// <summary>
@@ -233,6 +246,15 @@ public sealed partial class Renderer
 
         // ---- compact contents: grow, blur and fade away as the pill opens ----
         float ca = Clamp01(1f - e * 2.4f);
+        // Minimal mode: the contents fade out as the pill shrinks to the thin bar.
+        float normalH = (attached ? Layout.CompactHAttached : Layout.CompactH) * S;
+        if (rect.Height < normalH)
+        {
+            float minH = Layout.Minimal(_state).h * S;
+            float span = Math.Max(1, normalH - minH);
+            float k = Clamp01((rect.Height - minH) / span);
+            ca *= k * k;
+        }
         if (ca > 0.01f)
         {
             var crect = new SKRect(rect.MidX - compactSize.Width / 2f, rect.Top,
@@ -311,6 +333,7 @@ public sealed partial class Renderer
             case ViewKind.Clipboard: DrawClipboard(b); break;
             case ViewKind.Tray: DrawTray(b); break;
             case ViewKind.Settings: DrawSettings(b); break;
+            case ViewKind.Assistant: DrawAssistant(b); break;
         }
     }
 
@@ -1089,6 +1112,7 @@ public sealed partial class Renderer
         ViewKind.Clipboard => "\uE77F",
         ViewKind.Tray => "\uE7B8",
         ViewKind.Settings => "\uE713",
+        ViewKind.Assistant => RobotGlyph,
         _ => "\uE700",
     };
 
@@ -2094,14 +2118,21 @@ public sealed partial class Renderer
 
         // ---- Behavior ----
         y = SectionHeader(Loc.T("section.behavior"), y, b);
-        card = Card(y, rowH * 2, b);
+        card = Card(y, rowH * 3, b);
         var modes = new[] { ExpandMode.Click, ExpandMode.Hover };
         SegmentRow(card, y, Loc.T("settings.expandmode"), new[] { Loc.T("expandmode.Click"), Loc.T("expandmode.Hover") },
             Array.IndexOf(modes, st.ExpandMode), i => _act.SetExpandMode(modes[i]), "seg.expand", "\uE962", IosTeal);
         y = NextRow(card, y);
         SwitchRow(card, y, Loc.T("settings.startup"), st.StartWithWindows,
             () => _act.SetStartWithWindows(!st.StartWithWindows), "sw.startup", "\uE7E8", IosGreen);
-        y += rowH + 22 * S;
+        y = NextRow(card, y);
+        SwitchRow(card, y, Loc.T("settings.shrink"), st.ShrinkOverWindows,
+            () => _act.SetShrinkOverWindows(!st.ShrinkOverWindows), "sw.shrink", "\uE73F", IosIndigo);
+        y += rowH;
+        y = Footer(Loc.T("footer.shrink"), y, b);
+
+        // ---- Assistant ----
+        y = DrawAssistantSettings(y, b);
 
         // ---- Music ----
         y = SectionHeader(Loc.T("section.music"), y, b);
@@ -2293,6 +2324,7 @@ public sealed partial class Renderer
         ViewKind.Clipboard => IosIndigo,
         ViewKind.Tray => IosTeal,
         ViewKind.Camera => IosGray,
+        ViewKind.Assistant => IosPurple,
         _ => IosGray,
     };
 
