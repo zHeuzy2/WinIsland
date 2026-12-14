@@ -1,21 +1,68 @@
-MIT License
+WinIsland Source-Available License
 
-Copyright (c) 2026 zHeuzy
+Copyright (c) 2026 zHeuzy. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+WinIsland is source-available software. It is NOT open source. The source code
+is published so people can read it, learn from it, build it and contribute to
+it. All rights not expressly granted below are reserved by the copyright holder.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. What you may do
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+   a. Read and study the source code.
+   b. Build the software from source and run it on computers you own or
+      control, for your own personal, non-commercial use.
+   c. Fork this repository on GitHub, and make changes in that fork, only for
+      the purpose of preparing and submitting pull requests to this repository.
+
+2. What you may not do without prior written permission
+
+   a. Copy the source code, or any part of it, into another project, product
+      or code base, whether public or private.
+   b. Redistribute the software or the source code in any form, including
+      re-uploads, mirrors, repacks, installers, modified or "modded" builds,
+      and derivative works.
+   c. Use the software, the source code or any part of it for commercial
+      purposes, including selling it, bundling it with a paid product or
+      service, or offering it as part of a paid service.
+   d. Sublicense, sell, rent or lease the software or the source code.
+   e. Remove or change this license, the copyright notice or any attribution.
+
+   To ask for permission, open an issue at
+   https://github.com/zHeuzy2/WinIsland/issues.
+
+3. Contributions
+
+   By submitting a pull request or any other contribution to this repository,
+   you confirm that you have the right to submit it, and you grant zHeuzy a
+   perpetual, worldwide, irrevocable, royalty-free license to use, modify,
+   distribute and relicense that contribution as part of WinIsland or any
+   other project.
+
+4. Third-party components
+
+   Some files in this repository are owned by third parties and remain under
+   their own licenses, which this license does not change. In particular, the
+   files in WinIsland/QuickShare/Proto/ are Copyright Google LLC and licensed
+   under the Apache License, Version 2.0. The NuGet packages and other
+   dependencies used by WinIsland are covered by their own licenses.
+
+5. Earlier versions
+
+   Versions of WinIsland up to and including v1.2.0 were published under the
+   MIT License. This license applies to the repository from the commit that
+   introduced it onward, and to all later releases.
+
+6. Termination
+
+   If you break any of these terms, your rights under this license end
+   automatically and immediately.
+
+7. No warranty
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+   IN THE SOFTWARE.

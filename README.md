@@ -11,7 +11,7 @@ system stats and your clipboard, with smooth 60 fps animations.
 [![Release](https://img.shields.io/github/v/release/zHeuzy2/WinIsland?label=download&color=0A84FF)](https://github.com/zHeuzy2/WinIsland/releases/latest)
 [![Build](https://github.com/zHeuzy2/WinIsland/actions/workflows/build.yml/badge.svg)](https://github.com/zHeuzy2/WinIsland/actions/workflows/build.yml)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
-[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+[![License: source-available](https://img.shields.io/badge/license-source--available-lightgrey)](LICENSE)
 
 <img src="WinIsland/demo/winisland-demo.gif" width="720" alt="WinIsland demo: music, track change, timer, tasks, system stats and settings" />
 
@@ -133,4 +133,7 @@ GitHub publishes for each file.
 
 ## 📄 License
 
-MIT. See [`LICENSE`](LICENSE).
+WinIsland is **source-available, not open source**. Copyright (c) 2026 zHeuzy, all rights reserved. See [`LICENSE`](LICENSE) for the full terms.
+
+- ✅ You can read the code, build it and run WinIsland on your own PCs for personal use, and send pull requests.
+- ❌ You can't copy the code (or parts of it) into another project, redistribute WinIsland (re-uploads, mirrors, repacks, modded builds) or use it commercially without written permission.
