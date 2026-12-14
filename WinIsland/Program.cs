@@ -246,16 +246,23 @@ internal sealed class IslandApp : IIslandActions
 
         // AI assistant: answers that finish while the island is closed get an alert.
         _ai = new AiService(_state, notify);
-        _ai.RouteDetected += (url, route) => RunOnUi(() =>
+        _ai.RouteDetected += (accountId, url, route) => RunOnUi(() =>
         {
-            var st = _state.Settings;
-            if (st.AiApiUrl != url) return;
-            st.AiApiRouteUrl = url;
-            st.AiApiRouteBase = route.Base;
-            st.AiApiRouteAnthropic = route.Anthropic;
-            st.AiApiRouteBearer = route.Bearer;
-            st.Save();
+            var acc = _state.Settings.AiAccounts.FirstOrDefault(a => a.Id == accountId);
+            if (acc == null || acc.ApiUrl != url) return;
+            acc.RouteUrl = url;
+            acc.RouteBase = route.Base;
+            acc.RouteAnthropic = route.Anthropic;
+            acc.RouteBearer = route.Bearer;
+            _state.Settings.Save();
             ErrorLog.Info("assistant", $"route {route.ChatUrl} (bearer={route.Bearer})");
+        });
+        // The pool answered with another account: it becomes the one in use.
+        _ai.AccountSwitched += (provider, id) => RunOnUi(() =>
+        {
+            _state.Settings.AiActive[provider.ToString()] = id;
+            _state.Settings.Save();
+            _needsRender = true;
         });
         _ai.Finished += answer => RunOnUi(() =>
         {
@@ -1995,6 +2002,7 @@ internal sealed class IslandApp : IIslandActions
         {
             SelectView(ViewKind.Assistant);
             if (_state.Settings.ExpandMode == ExpandMode.Click) _state.ClickExpanded = true;
+            if (_state.AiSettingsOpen) CloseAiSettings();
             _state.FocusId = "ai";
             HoldFocus();
         }
@@ -2090,6 +2098,7 @@ internal sealed class IslandApp : IIslandActions
     {
         _ai.NewChat();
         _state.AiInput.Clear();
+        _state.AiClipMenu = false;
         _state.Scroll[(int)ViewKind.Assistant] = 0;
         _needsRender = true;
     }
@@ -2106,6 +2115,7 @@ internal sealed class IslandApp : IIslandActions
         string preview = OneLinePreview(clip);
         if (preview.Length > 60) preview = preview[..60] + "…";
         _ai.Send(prompt, Loc.T("ai.act." + kind) + ": \u201C" + preview + "\u201D");
+        _state.AiClipMenu = false;
         _state.FocusId = "ai";
         HoldFocus();
         _needsRender = true;
@@ -2122,7 +2132,9 @@ internal sealed class IslandApp : IIslandActions
         _state.Settings.AiProvider = provider;
         _state.Settings.Save();
         if (_state.FocusId != null && _state.FocusId != "ai") _state.FocusId = null;
-        if (provider == AiProvider.Api && _state.AiModels.Length == 0) _ai.RefreshModels();
+        _state.AiConfirmRemove = null;
+        _ai.ResetModels();
+        if (provider == AiProvider.Api) _ai.RefreshModels();
         _needsRender = true;
     }
 
@@ -2134,25 +2146,153 @@ internal sealed class IslandApp : IIslandActions
         _needsRender = true;
     }
 
+    public void SetAiFailover(bool enabled)
+    {
+        _state.Settings.AiFailover = enabled;
+        _state.Settings.Save();
+        _needsRender = true;
+    }
+
+    // The settings page shares the assistant's scroll slot: the chat's
+    // position is put aside while it shows.
+    private float _aiChatScroll;
+
+    public void AiToggleSettings()
+    {
+        if (_state.AiSettingsOpen) { CloseAiSettings(); AiFocusInput(); return; }
+        if (_state.Composer.Active) _state.Composer.Close();
+        _aiChatScroll = _state.Scroll[(int)ViewKind.Assistant];
+        _state.Scroll[(int)ViewKind.Assistant] = 0;
+        _state.AiSettingsOpen = true;
+        _state.AiClipMenu = false;
+        _state.FocusId = null;
+        _needsRender = true;
+    }
+
+    private void CloseAiSettings()
+    {
+        _state.AiSettingsOpen = false;
+        _state.AiConfirmRemove = null;
+        if (_state.FocusId != null && _state.FocusId != "ai") { _state.FieldEdit.Clear(); _state.FocusId = null; }
+        _state.Scroll[(int)ViewKind.Assistant] = _aiChatScroll;
+        _needsRender = true;
+    }
+
+    public void AiToggleClipMenu()
+    {
+        _state.AiClipMenu = !_state.AiClipMenu;
+        _needsRender = true;
+    }
+
+    /// <summary>The account in use, stored in the settings (the synthesized PC login is added on first change).</summary>
+    private AiAccount? EditableAccount()
+    {
+        var st = _state.Settings;
+        var acc = AiCatalog.ActiveAccount(st, st.AiProvider);
+        if (acc == null) return null;
+        if (!st.AiAccounts.Any(a => a.Id == acc.Id))
+        {
+            st.AiAccounts = new List<AiAccount>(st.AiAccounts) { acc };
+            st.AiActive[st.AiProvider.ToString()] = acc.Id;
+        }
+        return acc;
+    }
+
+    public void AiAddAccount()
+    {
+        var st = _state.Settings;
+        var p = st.AiProvider;
+        var info = AiCatalog.Get(p);
+        var current = AiCatalog.ActiveAccount(st, p);
+        var list = new List<AiAccount>(st.AiAccounts);
+        // The PC's own login stays in the pool, first.
+        if (info.Kind != AiKind.Api && !list.Any(a => a.Provider == p)) list.Add(AiCatalog.DefaultAccount(p));
+        var acc = new AiAccount { Provider = p, Isolated = info.Kind != AiKind.Api };
+        if (info.Kind == AiKind.Api && current != null)
+        {
+            // Usually another key for the same endpoint: keep its address and model.
+            acc.ApiUrl = current.ApiUrl;
+            acc.ApiModel = current.ApiModel;
+        }
+        list.Add(acc);
+        st.AiAccounts = list;
+        st.AiActive[p.ToString()] = acc.Id;
+        st.Save();
+        _state.AiConfirmRemove = null;
+        _ai.ResetModels();
+        if (info.Kind == AiKind.Api) BeginEditField(acc.ApiUrl.Length > 0 ? "ai.key" : "ai.url");
+        else AiLogin();
+        _needsRender = true;
+    }
+
+    public void AiSelectAccount(string id)
+    {
+        var st = _state.Settings;
+        st.AiActive[st.AiProvider.ToString()] = id;
+        st.Save();
+        _ai.ClearCooldown(id);
+        _state.AiConfirmRemove = null;
+        if (_state.FocusId != null && _state.FocusId != "ai") { _state.FieldEdit.Clear(); _state.FocusId = null; }
+        _ai.ResetModels();
+        if (st.AiProvider == AiProvider.Api) _ai.RefreshModels();
+        _needsRender = true;
+    }
+
+    public void AiRemoveAccount(string id)
+    {
+        // First tap asks, the second removes.
+        if (_state.AiConfirmRemove != id) { _state.AiConfirmRemove = id; _needsRender = true; return; }
+        _state.AiConfirmRemove = null;
+        var st = _state.Settings;
+        var acc = st.AiAccounts.FirstOrDefault(a => a.Id == id);
+        if (acc != null)
+        {
+            st.AiAccounts = st.AiAccounts.Where(a => a.Id != id).ToList();
+            if (acc.Isolated) AiService.DeleteAccountData(acc.Id);
+            string key = acc.Provider.ToString();
+            if (st.AiActive.TryGetValue(key, out var cur) && cur == id)
+            {
+                var next = st.AiAccounts.FirstOrDefault(a => a.Provider == acc.Provider);
+                if (next != null) st.AiActive[key] = next.Id; else st.AiActive.Remove(key);
+            }
+            st.Save();
+        }
+        if (_state.FocusId != null && _state.FocusId != "ai") { _state.FieldEdit.Clear(); _state.FocusId = null; }
+        _ai.ResetModels();
+        if (st.AiProvider == AiProvider.Api) _ai.RefreshModels();
+        _needsRender = true;
+    }
+
+    public void AiLogin()
+    {
+        var st = _state.Settings;
+        var acc = AiCatalog.ActiveAccount(st, st.AiProvider);
+        if (acc == null) return;
+        string? err = AiService.OpenLoginTerminal(acc, st.AiAcpCommand);
+        if (err != null) ShowAlert("\uE783", Loc.T("ai.acc.loginfailed"), err, 6000);
+        _needsRender = true;
+    }
+
     public void BeginEditField(string id)
     {
         var st = _state.Settings;
+        var acc = AiCatalog.ActiveAccount(st, st.AiProvider);
+        bool api = st.AiProvider == AiProvider.Api;
+        st.AiServiceModels.TryGetValue(st.AiProvider.ToString(), out var serviceModel);
         string value = id switch
         {
-            "ai.url" => st.AiApiUrl,
-            "ai.model" => st.AiProvider switch
-            {
-                AiProvider.Claude => st.AiClaudeModel,
-                AiProvider.Codex => st.AiCodexModel,
-                _ => st.AiApiModel,
-            },
+            "ai.url" => acc?.ApiUrl ?? "",
+            "ai.model" => api ? acc?.ApiModel ?? "" : serviceModel ?? "",
+            "ai.acc.name" => acc?.Name ?? "",
+            "ai.cmd" => st.AiAcpCommand,
             _ => "", // the key is never shown again; typing replaces it
         };
         _state.FieldEdit.Set(value);
         _state.FocusId = id;
+        _state.AiConfirmRemove = null;
         HoldFocus();
-        // Opening the model picker with nothing listed yet: try again.
-        if (id == "ai.model" && st.AiProvider == AiProvider.Api && _state.AiModels.Length == 0) _ai.RefreshModels();
+        // Opening the model picker with nothing listed yet: ask the API or agent.
+        if (id == "ai.model" && AiCatalog.Get(st.AiProvider).Kind != AiKind.Cli && _state.AiModels.Length == 0) _ai.RefreshModels();
         _needsRender = true;
     }
 
@@ -2162,43 +2302,60 @@ internal sealed class IslandApp : IIslandActions
         if (id == null || id == "ai") return;
         var st = _state.Settings;
         string v = _state.FieldEdit.Text.Trim();
+        bool api = st.AiProvider == AiProvider.Api;
+        var acc = id == "ai.cmd" || (id == "ai.model" && !api) ? null : EditableAccount();
+        bool refresh = false;
         switch (id)
         {
-            case "ai.url": st.AiApiUrl = v; break;
-            case "ai.model":
-                if (st.AiProvider == AiProvider.Claude) st.AiClaudeModel = v;
-                else if (st.AiProvider == AiProvider.Codex) st.AiCodexModel = v;
-                else
-                {
-                    // A partial name that matches a single listed model picks it.
-                    var models = _state.AiModels;
-                    if (v.Length > 0 && !models.Contains(v))
-                    {
-                        var hits = models.Where(m => m.Contains(v, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
-                        if (hits.Length == 1) v = hits[0];
-                    }
-                    st.AiApiModel = v;
-                }
+            case "ai.url":
+                if (acc != null) { acc.ApiUrl = v; acc.RouteUrl = ""; refresh = true; }
                 break;
-            case "ai.key": st.AiApiKey = AiService.ProtectKey(v); break;
+            case "ai.model":
+            {
+                // A partial name that matches a single listed model picks it.
+                var models = _state.AiModels;
+                if (v.Length > 0 && !models.Contains(v))
+                {
+                    var hits = models.Where(m => m.Contains(v, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+                    if (hits.Length == 1) v = hits[0];
+                }
+                if (api) { if (acc != null) acc.ApiModel = v; }
+                else SetServiceModel(v);
+                break;
+            }
+            case "ai.key":
+                if (acc != null) { acc.Key = AiService.ProtectKey(v); if (api) { acc.RouteUrl = ""; refresh = true; } }
+                break;
+            case "ai.acc.name":
+                if (acc != null) acc.Name = v;
+                break;
+            case "ai.cmd":
+                st.AiAcpCommand = v;
+                _ai.ResetModels();
+                break;
         }
         st.Save();
         _state.FieldEdit.Clear();
         _state.FocusId = null;
         // A new address or key: find its route again and list the models.
-        if (id is "ai.url" or "ai.key")
-        {
-            st.AiApiRouteUrl = "";
-            st.Save();
-            _ai.RefreshModels();
-        }
+        if (refresh) _ai.RefreshModels();
         _needsRender = true;
+    }
+
+    private void SetServiceModel(string model)
+    {
+        var st = _state.Settings;
+        string key = st.AiProvider.ToString();
+        if (model.Length == 0) st.AiServiceModels.Remove(key);
+        else st.AiServiceModels[key] = model;
     }
 
     public void PickModel(string id)
     {
-        _state.Settings.AiApiModel = id;
-        _state.Settings.Save();
+        var st = _state.Settings;
+        if (st.AiProvider == AiProvider.Api) { if (EditableAccount() is { } acc) acc.ApiModel = id; }
+        else SetServiceModel(id);
+        st.Save();
         _state.FieldEdit.Clear();
         _state.FocusId = null;
         _needsRender = true;

@@ -39,10 +39,12 @@ public sealed partial class Renderer
 
     private void DrawAssistant(SKRect b)
     {
+        if (_state.AiSettingsOpen) { DrawAiSettingsPage(b); return; }
         var ai = _state.Ai;
+        if (Layout.AssistantCompact(_state)) { DrawPromptBar(b, ai); return; }
         float padX = 18 * S;
 
-        // ---- header: robot, title, provider chip, new chat ----
+        // ---- header: robot, title, provider chip; settings and new chat ----
         float headCy = b.Top + 22 * S;
         Icon(RobotGlyph, b.Left + padX + 8 * S, headCy, 15 * S, Accent);
         string title = Loc.T("tab.assistant");
@@ -53,39 +55,61 @@ public sealed partial class Renderer
         float cw = Measure(prov, _textSemi, 10.5f * S) + 14 * S;
         RoundRect(new SKRect(cx0, headCy - 9 * S, cx0 + cw, headCy + 9 * S), 9 * S, White(0.08f));
         Text(prov, cx0 + cw / 2, Base(headCy, 10.5f), _textSemi, 10.5f * S, Fg2, SKTextAlign.Center);
-        if (ai.Messages.Length > 0 || ai.Error != null)
-        {
-            float nx = b.Right - padX - 6 * S;
-            Icon("\uE710", nx, headCy, 12 * S, Fg2);
-            AddRegion(new SKRect(nx - 15 * S, headCy - 15 * S, nx + 15 * S, headCy + 15 * S), () => _act.AiNewChat(), radius: 15 * S);
-        }
+        float nx = b.Right - padX - 6 * S;
+        Icon("\uE710", nx, headCy, 12 * S, Fg2);
+        AddRegion(new SKRect(nx - 15 * S, headCy - 15 * S, nx + 15 * S, headCy + 15 * S), () => _act.AiNewChat(), radius: 15 * S);
+        float gx = nx - 32 * S;
+        Icon(GearGlyph, gx, headCy, 13 * S, Fg2);
+        AddRegion(new SKRect(gx - 15 * S, headCy - 15 * S, gx + 15 * S, headCy + 15 * S), () => _act.AiToggleSettings(), radius: 15 * S);
 
         // ---- prompt field (grows up to 4 lines) ----
         float textL = b.Left + 12 * S + 16 * S, textR = b.Right - 12 * S - 44 * S;
         var inputLines = WrapIndexed(_state.AiInput.Text, _text, AiBody * S, textR - textL);
         int shown = Math.Clamp(inputLines.Count, 1, 4);
+        SetInputLines(shown);
         float fieldH = Anim("ai.field.h", 20 * S + shown * AiLineH * S, 22);
         var field = new SKRect(b.Left + 12 * S, b.Bottom - 8 * S - fieldH, b.Right - 12 * S, b.Bottom - 8 * S);
-        DrawPromptField(field, textL, textR, inputLines, ai);
+        DrawPromptField(field, field.Left, textL, textR, inputLines, ai);
 
         // ---- conversation ----
         var area = new SKRect(b.Left, b.Top + 42 * S, b.Right, field.Top - 6 * S);
-        if (ai.Messages.Length == 0 && !ai.Busy && ai.Error == null) DrawAssistantEmpty(area);
-        else DrawConversation(area, ai, padX);
+        DrawConversation(area, ai, padX);
+    }
+
+    private const string GearGlyph = "\uE713";
+
+    /// <summary>
+    /// Publishes how many lines the prompt shows. The island's height is
+    /// read from it, so a change asks for another frame to resize the pill.
+    /// </summary>
+    private void SetInputLines(int lines)
+    {
+        if (_state.AiInputLines == lines) return;
+        _state.AiInputLines = lines;
+        _animating = true;
     }
 
     private string ProviderLabel()
     {
         var st = _state.Settings;
-        return st.AiProvider switch
+        var info = AiCatalog.Get(st.AiProvider);
+        string label = st.AiProvider switch
         {
             AiProvider.Claude => "Claude",
-            AiProvider.Codex => "Codex",
-            _ => string.IsNullOrWhiteSpace(st.AiApiModel) ? "API" : Truncate(st.AiApiModel.Trim(), _textSemi, 10.5f * S, 120 * S),
+            AiProvider.Api => AiCatalog.ActiveAccount(st, AiProvider.Api) is { } a && !string.IsNullOrWhiteSpace(a.ApiModel)
+                ? Truncate(a.ApiModel.Trim(), _textSemi, 10.5f * S, 120 * S) : "API",
+            AiProvider.Acp => AiCatalog.SplitCommand(st.AiAcpCommand).exe is { Length: > 0 } exe ? Path.GetFileNameWithoutExtension(exe) : "ACP",
+            _ => info.Name,
         };
+        // Which account of the pool answers, when there is a choice.
+        var accounts = AiCatalog.AccountsFor(st, st.AiProvider);
+        var active = AiCatalog.ActiveAccount(st, st.AiProvider);
+        if (accounts.Count > 1 && active != null)
+            label += " · " + Truncate(AiCatalog.DisplayName(active, accounts.IndexOf(active)), _textSemi, 10.5f * S, 90 * S);
+        return label;
     }
 
-    private void DrawPromptField(SKRect field, float textL, float textR, List<(int start, int len)> lines, AiSnapshot ai)
+    private void DrawPromptField(SKRect field, float focusLeft, float textL, float textR, List<(int start, int len)> lines, AiSnapshot ai)
     {
         bool focused = _state.FocusId == "ai";
         float f = Anim("ai.focus", focused ? 1 : 0, 14);
@@ -96,7 +120,7 @@ public sealed partial class Renderer
             using var ring = new SKPaint { IsAntialias = true, IsStroke = true, StrokeWidth = 1.2f * S, Color = Accent.WithAlpha((byte)(120 * f)) };
             _c.DrawRoundRect(SKRect.Inflate(field, -0.6f * S, -0.6f * S), rad, rad, ring);
         }
-        AddRegion(new SKRect(field.Left, field.Top, textR + 6 * S, field.Bottom), () => _act.AiFocusInput(), radius: rad, hover: !focused);
+        AddRegion(new SKRect(focusLeft, field.Top, textR + 2 * S, field.Bottom), () => _act.AiFocusInput(), radius: rad, hover: !focused);
 
         string text = _state.AiInput.Text;
         float lineH = AiLineH * S, size = AiBody * S;
@@ -105,8 +129,11 @@ public sealed partial class Renderer
         if (text.Length == 0)
         {
             Text(Loc.T("ai.placeholder"), textL, top + lineH / 2 + size * 0.35f, _text, size, Fg3);
-            if (!focused && _state.Settings.AiHotkey && _state.AiHotkeyOk)
-                Text(Loc.T("ai.hotkey.hint"), textR - 4 * S, top + lineH / 2 + 11 * S * 0.35f, _text, 11 * S, White(0.28f), SKTextAlign.Right);
+            // Right of the placeholder: the shortcut while closed, the service while typing.
+            string hint = !focused && _state.Settings.AiHotkey && _state.AiHotkeyOk ? Loc.T("ai.hotkey.hint")
+                : focused ? ProviderLabel() : "";
+            if (hint.Length > 0)
+                Text(Truncate(hint, _text, 11 * S, (textR - textL) * 0.45f), textR - 4 * S, top + lineH / 2 + 11 * S * 0.35f, _text, 11 * S, White(0.28f), SKTextAlign.Right);
         }
         else
         {
@@ -171,38 +198,56 @@ public sealed partial class Renderer
         _c.DrawPath(path, p);
     }
 
-    private void DrawAssistantEmpty(SKRect area)
+    /// <summary>
+    /// The assistant before a conversation: just the prompt, with the
+    /// settings gear on its left and, when the clipboard has text, a button that
+    /// unfolds the quick actions under it.
+    /// </summary>
+    private void DrawPromptBar(SKRect b, AiSnapshot ai)
     {
-        string clip = OneLine(_state.ClipText ?? "").Trim();
-        bool hasClip = clip.Length > 0;
-        float blockH = hasClip ? 150 * S : 92 * S;
-        float top = area.MidY - blockH / 2;
+        float pad = Layout.AiBarPad * S;
+        bool hasClip = !string.IsNullOrWhiteSpace(_state.ClipText);
+        float clipW = hasClip ? 32 * S : 0;
+        float left = b.Left + pad, right = b.Right - pad;
+        float textL = left + 40 * S, textR = right - 44 * S - clipW;
+        var inputLines = WrapIndexed(_state.AiInput.Text, _text, AiBody * S, textR - textL);
+        int shown = Math.Clamp(inputLines.Count, 1, 4);
+        SetInputLines(shown);
+        float fieldH = Anim("ai.field.h", (Layout.AiFieldBase + shown * Layout.AiLine) * S, 22);
+        var field = new SKRect(left, b.Top + pad, right, b.Top + pad + fieldH);
+        DrawPromptField(field, left + 36 * S, textL, textR, inputLines, ai);
 
-        float icy = top + 22 * S;
-        Circle(area.MidX, icy, 22 * S, Accent.WithAlpha(40));
-        Icon(RobotGlyph, area.MidX, icy, 19 * S, Lerp(Accent, SKColors.White, 0.25f));
-        Text(Loc.T("ai.hello"), area.MidX, icy + 46 * S, _display, 17 * S, Fg, SKTextAlign.Center);
+        // Buttons line up with the send button (the last line of a tall prompt).
+        float by = field.Bottom - Math.Min(field.Height, 40 * S) / 2;
+        float gx = left + 20 * S;
+        Icon(GearGlyph, gx, by, 14 * S, Fg2);
+        AddRegion(new SKRect(gx - 15 * S, by - 15 * S, gx + 15 * S, by + 15 * S), () => _act.AiToggleSettings(), radius: 15 * S);
+
         if (!hasClip) return;
+        bool menu = Layout.AiClipMenuOn(_state);
+        float cx = textR + 18 * S;
+        if (menu) Circle(cx, by, 14 * S, Accent.WithAlpha(50));
+        Icon("\uE77F", cx, by, 13 * S, menu ? Accent : Fg2);
+        AddRegion(new SKRect(cx - 14 * S, by - 15 * S, cx + 14 * S, by + 15 * S), () => _act.AiToggleClipMenu(), radius: 14 * S);
 
-        float py = icy + 72 * S;
-        string preview = Loc.T("ai.fromclip") + ": \u201C" + clip + "\u201D";
-        Text(Truncate(preview, _text, 11.5f * S, area.Width - 60 * S), area.MidX, py, _text, 11.5f * S, Fg3, SKTextAlign.Center);
-
+        float rowA = Anim("ai.clip.row", menu ? 1 : 0, 18);
+        if (rowA < 0.01f) return;
         var acts = new[] { ("summarize", "\uE8FD"), ("translate", "\uE8C1"), ("explain", "\uE897") };
-        float gap = 8 * S, h = 32 * S;
-        var widths = acts.Select(a => Measure(Loc.T("ai.act." + a.Item1), _textSemi, 12.5f * S) + 44 * S).ToArray();
-        float total = widths.Sum() + gap * (acts.Length - 1);
-        float x = area.MidX - total / 2, cy = py + 26 * S;
+        float gap = 8 * S, h = 30 * S;
+        var widths = acts.Select(a => Measure(Loc.T("ai.act." + a.Item1), _textSemi, 12.5f * S) + 42 * S).ToArray();
+        float x = left + 2 * S, cy = field.Bottom + Layout.AiClipRowH * S / 2;
+        BeginLayer(rowA, 0, new SKRect(b.Left, field.Bottom, b.Right, b.Bottom));
         for (int i = 0; i < acts.Length; i++)
         {
             var (kind, glyph) = acts[i];
             var chip = new SKRect(x, cy - h / 2, x + widths[i], cy + h / 2);
             RoundRect(chip, h / 2, White(0.09f));
-            Icon(glyph, chip.Left + 17 * S, cy, 11.5f * S, Accent);
-            Text(Loc.T("ai.act." + kind), chip.Left + 30 * S, Base(cy, 12.5f), _textSemi, 12.5f * S, Fg);
-            AddRegion(chip, () => _act.AiQuickAction(kind), radius: h / 2);
+            Icon(glyph, chip.Left + 16 * S, cy, 11.5f * S, Accent);
+            Text(Loc.T("ai.act." + kind), chip.Left + 29 * S, Base(cy, 12.5f), _textSemi, 12.5f * S, Fg);
+            if (menu) AddRegion(chip, () => _act.AiQuickAction(kind), radius: h / 2);
             x += widths[i] + gap;
         }
+        _c.Restore();
     }
 
     // ---- conversation list ----
@@ -334,6 +379,9 @@ public sealed partial class Renderer
             float a = 0.25f + 0.75f * Clamp01(0.5f + 0.5f * MathF.Sin((float)_time * 6f - i * 0.9f));
             Circle(x + i * 8 * S, cy + 2 * S, 2.4f * S, White(0.75f * a));
         }
+        // The pool moved on to another account.
+        if (_state.Ai.Note is { Length: > 0 } note)
+            Text(Truncate(note, _text, 11.5f * S, 300 * S), x + 30 * S, Base(cy, 11.5f), _text, 11.5f * S, Fg3);
         RequestWake(1 / 30f);
     }
 
@@ -763,89 +811,276 @@ public sealed partial class Renderer
     }
 
     // =====================================================================
-    // Settings section
+    // Assistant settings page (the gear in the chat)
     // =====================================================================
 
-    private (AiProvider p, bool found, double at) _cliCheck = (AiProvider.Api, false, -100);
+    private readonly Dictionary<AiProvider, (bool found, string cmd, double at)> _cliCheck = new();
 
+    /// <summary>Whether the service's program is installed (checked at most every 5 s).</summary>
     private bool CliInstalled(AiProvider p)
     {
-        if (_cliCheck.p != p || _time - _cliCheck.at > 5)
-            _cliCheck = (p, AiService.FindCli(p) != null, _time);
-        return _cliCheck.found;
+        string cmd = p == AiProvider.Acp ? _state.Settings.AiAcpCommand : "";
+        if (!_cliCheck.TryGetValue(p, out var c) || c.cmd != cmd || _time - c.at > 5)
+            _cliCheck[p] = c = (AiService.FindCli(p, cmd) != null, cmd, _time);
+        return c.found;
     }
 
-    private float DrawAssistantSettings(float y, SKRect b)
+    private float _aiSetContentH = 800;
+
+    private void DrawAiSettingsPage(SKRect b)
     {
         var st = _state.Settings;
+        var info = AiCatalog.Get(st.AiProvider);
+        bool api = info.Kind == AiKind.Api;
         float rowH = RowH * S;
-        y = SectionHeader(Loc.T("section.assistant"), y, b);
-        bool api = st.AiProvider == AiProvider.Api;
-        int rows = api ? 5 : 4;
-        float sugH = 34 * S;
-        var (sugs, more) = api && _state.FocusId == "ai.model" ? ModelSuggestions() : (new List<string>(), 0);
-        string modelsStatus = _state.AiModelsStatus;
-        bool statusRow = api && _state.FocusId == "ai.model" && sugs.Count == 0 && modelsStatus.Length > 0;
-        int extra = sugs.Count + (more > 0 ? 1 : 0) + (statusRow ? 1 : 0);
-        var card = Card(y, rowH * rows + sugH * extra, b);
 
-        var provs = new[] { AiProvider.Claude, AiProvider.Codex, AiProvider.Api };
-        SegmentRow(card, y, Loc.T("ai.provider"), new[] { "Claude", "Codex", "API" },
-            Array.IndexOf(provs, st.AiProvider), i => _act.SetAiProvider(provs[i]), "seg.ai", RobotGlyph, IosPurple);
-        y = NextRow(card, y);
+        // ---- header: back to the chat, title ----
+        float headCy = b.Top + 22 * S;
+        float bx = b.Left + 18 * S;
+        string back = Loc.T("tab.assistant");
+        float bw = Measure(back, _text, 14 * S);
+        Icon("\uE76B", bx + 5 * S, headCy, 12 * S, Accent);
+        Text(back, bx + 17 * S, Base(headCy, 14), _text, 14 * S, Accent);
+        AddRegion(new SKRect(bx - 6 * S, headCy - 15 * S, bx + 23 * S + bw, headCy + 15 * S), () => _act.AiToggleSettings(), radius: 12 * S);
+        string title = Loc.T("ai.settings");
+        float titleX = Math.Max(b.MidX, bx + 23 * S + bw + 12 * S + Measure(title, _textSemi, 15 * S) / 2);
+        Text(title, titleX, Base(headCy, 15), _textSemi, 15 * S, Fg, SKTextAlign.Center);
 
-        if (api)
+        var list = new SKRect(b.Left, b.Top + 42 * S, b.Right, b.Bottom);
+        float scroll = BeginScroll(ViewKind.Assistant, list, _aiSetContentH, "aiset");
+        float y = list.Top - scroll + 2 * S, startY = y;
+
+        // ---- service ----
+        y = SectionHeader(Loc.T("ai.section.service"), y, b);
+        var svcs = AiCatalog.All;
+        var card = Card(y, rowH * svcs.Length, b);
+        for (int i = 0; i < svcs.Length; i++)
         {
-            EditRow(card, y, Loc.T("ai.url"), st.AiApiUrl, "ai.url", "https://api.openai.com/v1", false, "\uE71B", IosBlue);
-            y = NextRow(card, y);
-            EditRow(card, y, Loc.T("ai.model"), st.AiApiModel, "ai.model",
-                Loc.T(_state.AiModels.Length > 0 ? "ai.choose" : "ai.notset"), false, "\uE950", IosTeal);
+            ServiceRow(card, y, svcs[i], svcs[i].Provider == st.AiProvider);
+            y = i < svcs.Length - 1 ? NextRow(card, y) : y + rowH;
+        }
+        y += 22 * S;
+
+        // ---- custom agent command ----
+        if (st.AiProvider == AiProvider.Acp)
+        {
+            y = SectionHeader(Loc.T("ai.section.agent"), y, b);
+            card = Card(y, rowH, b);
+            EditRow(card, y, Loc.T("ai.cmd"), st.AiAcpCommand, "ai.cmd", "goose acp", false, "\uE756", IosIndigo);
             y += rowH;
-            foreach (var id in sugs)
-            {
-                var r = new SKRect(card.Left, y, card.Right, y + sugH);
-                bool cur = id == st.AiApiModel;
-                Text(Truncate(id, _text, 13 * S, r.Width - 92 * S), RowLabelX(card), Base(r.MidY, 13), _text, 13 * S, cur ? Accent : Fg);
-                if (cur) Icon("\uE73E", card.Right - 20 * S, r.MidY, 11 * S, Accent);
-                string pick = id;
-                AddRegion(SKRect.Inflate(r, -4 * S, -1 * S), () => _act.PickModel(pick), radius: 8 * S);
-                y += sugH;
-            }
-            if (more > 0)
-            {
-                Text(string.Format(Loc.T("ai.models.more"), more), RowLabelX(card), Base(y + sugH / 2, 12), _text, 12 * S, Fg3);
-                y += sugH;
-            }
-            if (statusRow)
-            {
-                Text(Truncate(modelsStatus, _text, 12 * S, card.Width - 70 * S), RowLabelX(card), Base(y + sugH / 2, 12), _text, 12 * S, Fg3);
-                y += sugH;
-            }
-            Hline(card.Left + 52 * S, card.Right, y);
-            EditRow(card, y, Loc.T("ai.key"), st.AiApiKey.Length > 0 ? "set" : "", "ai.key", Loc.T("ai.notset"), true, "\uE8D7", IosOrange);
-            y = NextRow(card, y);
-        }
-        else
-        {
-            bool found = CliInstalled(st.AiProvider);
-            string name = st.AiProvider == AiProvider.Claude ? "Claude Code" : "Codex CLI";
-            InfoRow(card, y, name, Loc.T(found ? "ai.cli.found" : "ai.cli.missing"), "\uE756", IosGray, found ? IosGreen : Danger);
-            y = NextRow(card, y);
-            string model = st.AiProvider == AiProvider.Claude ? st.AiClaudeModel : st.AiCodexModel;
-            EditRow(card, y, Loc.T("ai.model"), model, "ai.model", Loc.T("ai.default"), false, "\uE950", IosTeal);
-            y = NextRow(card, y);
+            y = Footer(Loc.T("footer.ai.acp"), y, b);
         }
 
+        // ---- accounts (the pool) ----
+        var accounts = AiCatalog.AccountsFor(st, st.AiProvider);
+        var active = AiCatalog.ActiveAccount(st, st.AiProvider);
+        y = SectionHeader(Loc.T("ai.section.accounts"), y, b);
+        card = Card(y, rowH * (accounts.Count + 1), b);
+        for (int i = 0; i < accounts.Count; i++)
+        {
+            AccountRow(card, y, accounts[i], i, accounts[i] == active, api);
+            y = NextRow(card, y);
+        }
+        ButtonRow(card, y, Loc.T("ai.acc.add"), Accent, () => _act.AiAddAccount(), icon: "\uE710", tile: IosGreen);
+        y += rowH + 22 * S;
+
+        // ---- the selected account ----
+        if (active != null)
+        {
+            int idx = accounts.IndexOf(active);
+            bool keyRow = !api && info.KeyEnv != null;
+            bool canRemove = !(active.IsDefault && accounts.Count == 1);
+            var picker = api ? ModelPicker() : default;
+            int rows = 1 + (api ? 3 : 0) + (keyRow ? 1 : 0) + (api ? 0 : 1) + (canRemove ? 1 : 0);
+            y = SectionHeader(Loc.T("ai.section.account"), y, b);
+            card = Card(y, rowH * rows + PickerH(picker), b);
+
+            EditRow(card, y, Loc.T("ai.acc.name"), active.Name, "ai.acc.name", AiCatalog.DisplayName(active, idx), false, "\uE8AC", IosGray);
+            y = NextRow(card, y);
+            if (api)
+            {
+                EditRow(card, y, Loc.T("ai.url"), active.ApiUrl, "ai.url", "https://api.openai.com/v1", false, "\uE71B", IosBlue);
+                y = NextRow(card, y);
+                EditRow(card, y, Loc.T("ai.model"), active.ApiModel, "ai.model",
+                    Loc.T(_state.AiModels.Length > 0 ? "ai.choose" : "ai.notset"), false, "\uE950", IosTeal);
+                y = DrawModelPicker(card, y + rowH, picker, active.ApiModel);
+                Hline(card.Left + 52 * S, card.Right, y);
+                EditRow(card, y, Loc.T("ai.key"), active.Key.Length > 0 ? "set" : "", "ai.key", Loc.T("ai.notset"), true, "\uE8D7", IosOrange);
+                y += rowH;
+            }
+            else
+            {
+                if (keyRow)
+                {
+                    EditRow(card, y, Loc.T("ai.acc.apikey"), active.Key.Length > 0 ? "set" : "", "ai.key", Loc.T("ai.acc.optional"), true, "\uE8D7", IosOrange);
+                    y = NextRow(card, y);
+                }
+                string login = Loc.T(st.AiProvider == AiProvider.Acp ? "ai.acc.terminal" : "ai.acc.login");
+                ButtonRow(card, y, login, Accent, () => _act.AiLogin(), icon: "\uE756", tile: IosBlue);
+                y += rowH;
+            }
+            if (canRemove)
+            {
+                Hline(card.Left, card.Right, y);
+                bool confirm = _state.AiConfirmRemove == active.Id;
+                string id = active.Id;
+                ButtonRow(card, y, Loc.T(confirm ? "ai.acc.confirm" : "ai.acc.remove"), IosRed, () => _act.AiRemoveAccount(id), centered: true);
+                y += rowH;
+            }
+            string footer = api ? Loc.T("footer.ai.api")
+                : string.Format(Loc.T(active.Isolated ? "footer.ai.profile" : "footer.ai.pc"), ServiceName(info))
+                  + (keyRow ? Loc.T("footer.ai.key") : "");
+            y = Footer(footer, y, b);
+        }
+        else if (api)
+        {
+            y = Footer(Loc.T("footer.ai.api"), y - 22 * S, b);
+        }
+
+        // ---- model (one per CLI/agent service) ----
+        if (!api)
+        {
+            st.AiServiceModels.TryGetValue(st.AiProvider.ToString(), out var model);
+            model ??= "";
+            var picker = ModelPicker();
+            card = Card(y, rowH + PickerH(picker), b);
+            EditRow(card, y, Loc.T("ai.model"), model, "ai.model", Loc.T("ai.default"), false, "\uE950", IosTeal);
+            y = DrawModelPicker(card, y + rowH, picker, model);
+            y += 22 * S;
+        }
+
+        // ---- options ----
+        y = SectionHeader(Loc.T("ai.section.options"), y, b);
+        card = Card(y, rowH * 2, b);
+        SwitchRow(card, y, Loc.T("ai.failover"), st.AiFailover, () => _act.SetAiFailover(!st.AiFailover), "sw.aifail", "\uE895", IosGreen);
+        y = NextRow(card, y);
         string hk = st.AiHotkey && !_state.AiHotkeyOk ? Loc.T("ai.hotkey.busy") : Loc.T("ai.hotkey");
         SwitchRow(card, y, hk, st.AiHotkey, () => _act.SetAiHotkey(!st.AiHotkey), "sw.aihk", "\uE765", IosIndigo);
         y += rowH;
+        y = Footer(Loc.T("footer.ai.options"), y, b);
 
-        string footer = api
-            ? Loc.T("footer.ai.api")
-            : string.Format(Loc.T("footer.ai.cli"),
-                st.AiProvider == AiProvider.Claude ? "Claude Code" : "Codex",
-                st.AiProvider == AiProvider.Claude ? "claude" : "codex login");
-        return Footer(footer, y, b);
+        _aiSetContentH = y - startY + 8 * S;
+        EndScroll(ViewKind.Assistant, list, "aiset");
+    }
+
+    private static string ServiceName(AiServiceInfo s) => s.Provider switch
+    {
+        AiProvider.Api => Loc.T("ai.svc.api"),
+        AiProvider.Acp => Loc.T("ai.svc.acp"),
+        _ => s.Name,
+    };
+
+    private void ServiceRow(SKRect card, float y, AiServiceInfo svc, bool selected)
+    {
+        var row = RowRect(card, y);
+        IconTile(card.Left + 14 * S, row.MidY, svc.Glyph, (SKColor)svc.Color);
+        Text(ServiceName(svc), RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
+
+        var st = _state.Settings;
+        int stored = st.AiAccounts.Count(a => a.Provider == svc.Provider);
+        string status;
+        SKColor color = Fg3;
+        if (svc.Kind == AiKind.Api)
+            status = stored == 0 ? Loc.T("ai.api.none") : stored == 1 ? ApiHost(st.AiAccounts.First(a => a.Provider == svc.Provider)) : string.Format(Loc.T("ai.acc.count"), stored);
+        else if (svc.Provider == AiProvider.Acp && string.IsNullOrWhiteSpace(st.AiAcpCommand))
+            status = Loc.T("ai.notset");
+        else if (!CliInstalled(svc.Provider))
+        {
+            status = Loc.T("ai.cli.missing");
+            color = Danger.WithAlpha(210);
+        }
+        else
+        {
+            status = stored > 1 ? string.Format(Loc.T("ai.acc.count"), stored) : Loc.T("ai.cli.found");
+            color = stored > 1 ? Fg3 : IosGreen;
+        }
+
+        float right = card.Right - 14 * S;
+        if (selected)
+        {
+            Icon("\uE73E", card.Right - 20 * S, row.MidY, 12 * S, Accent);
+            right = card.Right - 38 * S;
+        }
+        float maxW = right - RowLabelX(card) - Measure(ServiceName(svc), _text, 14 * S) - 16 * S;
+        Text(Truncate(status, _text, 13 * S, maxW), right, Base(row.MidY, 13), _text, 13 * S, color, SKTextAlign.Right);
+        var p = svc.Provider;
+        AddRegion(SKRect.Inflate(row, -3 * S, -2 * S), () => _act.SetAiProvider(p), radius: 10 * S);
+    }
+
+    private void AccountRow(SKRect card, float y, AiAccount acc, int index, bool active, bool api)
+    {
+        var row = RowRect(card, y);
+        bool pc = !acc.Isolated && !api;
+        IconTile(card.Left + 14 * S, row.MidY, pc ? "\uE7F8" : "\uE77B", active ? Accent : IosGray);
+        string name = AiCatalog.DisplayName(acc, index);
+        Text(Truncate(name, _text, 14 * S, card.Width * 0.45f), RowLabelX(card), Base(row.MidY, 14), _text, 14 * S, Fg);
+
+        string status = "";
+        SKColor color = Fg3;
+        if (_state.AiCooldowns.TryGetValue(acc.Id, out var until) && until > DateTime.UtcNow)
+        {
+            status = string.Format(Loc.T("ai.acc.resting"), until.ToLocalTime().ToString("HH:mm"));
+            color = IosOrange;
+            RequestWake((float)Math.Min(60, (until - DateTime.UtcNow).TotalSeconds + 0.5));
+        }
+        else if (api) status = acc.ApiModel.Length > 0 ? acc.ApiModel : ApiHost(acc);
+
+        float right = card.Right - 14 * S;
+        if (active)
+        {
+            Icon("\uE73E", card.Right - 20 * S, row.MidY, 12 * S, Accent);
+            right = card.Right - 38 * S;
+        }
+        float maxW = right - RowLabelX(card) - Measure(name, _text, 14 * S) - 16 * S;
+        if (status.Length > 0) Text(Truncate(status, _text, 13 * S, maxW), right, Base(row.MidY, 13), _text, 13 * S, color, SKTextAlign.Right);
+        string id = acc.Id;
+        AddRegion(SKRect.Inflate(row, -3 * S, -2 * S), () => _act.AiSelectAccount(id), radius: 10 * S);
+    }
+
+    private static string ApiHost(AiAccount a) =>
+        Uri.TryCreate(a.ApiUrl.Trim(), UriKind.Absolute, out var u) ? u.Host : a.ApiUrl.Trim();
+
+    // ---- model picker (suggestions under the model field) ----
+
+    private readonly record struct Picker(List<string> Sugs, int More, bool Status);
+
+    private const float SugH = 34;
+
+    private Picker ModelPicker()
+    {
+        if (_state.FocusId != "ai.model") return new Picker(new List<string>(), 0, false);
+        var (sugs, more) = ModelSuggestions();
+        return new Picker(sugs, more, sugs.Count == 0 && _state.AiModelsStatus.Length > 0);
+    }
+
+    private float PickerH(Picker p) =>
+        p.Sugs == null ? 0 : (p.Sugs.Count + (p.More > 0 ? 1 : 0) + (p.Status ? 1 : 0)) * SugH * S;
+
+    private float DrawModelPicker(SKRect card, float y, Picker p, string current)
+    {
+        if (p.Sugs == null) return y;
+        float sugH = SugH * S;
+        foreach (var id in p.Sugs)
+        {
+            var r = new SKRect(card.Left, y, card.Right, y + sugH);
+            bool cur = id == current;
+            Text(Truncate(id, _text, 13 * S, r.Width - 92 * S), RowLabelX(card), Base(r.MidY, 13), _text, 13 * S, cur ? Accent : Fg);
+            if (cur) Icon("\uE73E", card.Right - 20 * S, r.MidY, 11 * S, Accent);
+            string pick = id;
+            AddRegion(SKRect.Inflate(r, -4 * S, -1 * S), () => _act.PickModel(pick), radius: 8 * S);
+            y += sugH;
+        }
+        if (p.More > 0)
+        {
+            Text(string.Format(Loc.T("ai.models.more"), p.More), RowLabelX(card), Base(y + sugH / 2, 12), _text, 12 * S, Fg3);
+            y += sugH;
+        }
+        if (p.Status)
+        {
+            Text(Truncate(_state.AiModelsStatus, _text, 12 * S, card.Width - 70 * S), RowLabelX(card), Base(y + sugH / 2, 12), _text, 12 * S, Fg3);
+            y += sugH;
+        }
+        return y;
     }
 
     /// <summary>A settings row whose value is edited inline (Enter saves, Esc cancels).</summary>

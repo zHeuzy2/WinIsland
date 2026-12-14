@@ -289,6 +289,16 @@ public sealed class AppState
     // ("Buscando modelos…", "12 modelos", or the error).
     public volatile string[] AiModels = Array.Empty<string>();
     public volatile string AiModelsStatus = "";
+    // The assistant's own settings page (the gear in the chat) is showing.
+    public volatile bool AiSettingsOpen;
+    // Clipboard quick actions unfolded under the prompt bar.
+    public volatile bool AiClipMenu;
+    // Lines the prompt bar shows (1-4), laid out by the renderer; sizes the bar.
+    public volatile int AiInputLines = 1;
+    // Account waiting for a second tap to be removed (null = none).
+    public volatile string? AiConfirmRemove;
+    // Accounts resting after a limit (id → until, UTC), published by AiService.
+    public volatile IReadOnlyDictionary<string, DateTime> AiCooldowns = new Dictionary<string, DateTime>();
     // Latest text on the clipboard (for the assistant's quick actions). UI thread.
     public string ClipText = "";
     public ViewKind View = ViewKind.Music;

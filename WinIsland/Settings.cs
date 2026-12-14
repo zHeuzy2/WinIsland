@@ -57,17 +57,28 @@ public sealed class AppSettings
 
     // ---- AI assistant ----
     public WinIsland.Services.AiProvider AiProvider { get; set; } = WinIsland.Services.AiProvider.Claude;
-    /// <summary>OpenAI-compatible base URL, e.g. https://api.openai.com/v1.</summary>
-    public string AiApiUrl { get; set; } = "";
-    public string AiApiModel { get; set; } = "";
-    /// <summary>API key encrypted with DPAPI for the current Windows user (base64).</summary>
-    public string AiApiKey { get; set; } = "";
-    /// <summary>Optional model for the CLIs (empty = the CLI's default).</summary>
-    public string AiClaudeModel { get; set; } = "";
-    public string AiCodexModel { get; set; } = "";
+    /// <summary>
+    /// Account pools of every service (CLI profiles and API endpoints). Replaced
+    /// wholesale when accounts are added or removed, so readers never see it change.
+    /// </summary>
+    public List<WinIsland.Services.AiAccount> AiAccounts { get; set; } = new();
+    /// <summary>Account in use per service (service name → account id).</summary>
+    public Dictionary<string, string> AiActive { get; set; } = new();
+    /// <summary>Model per CLI/ACP service (service name → model; empty = the agent's default).</summary>
+    public Dictionary<string, string> AiServiceModels { get; set; } = new();
+    /// <summary>Command line of the custom ACP agent, e.g. "goose acp".</summary>
+    public string AiAcpCommand { get; set; } = "";
+    /// <summary>Move to the next account of the pool when one hits a limit or loses its login.</summary>
+    public bool AiFailover { get; set; } = true;
     /// <summary>Global Alt+Space shortcut that opens the assistant.</summary>
     public bool AiHotkey { get; set; } = true;
-    /// <summary>Chat route detected for <see cref="AiApiRouteUrl"/> (base URL, Anthropic or OpenAI format, Bearer key).</summary>
+
+    // Single-account settings of v4, moved into AiAccounts / AiServiceModels by Migrate().
+    public string AiApiUrl { get; set; } = "";
+    public string AiApiModel { get; set; } = "";
+    public string AiApiKey { get; set; } = "";
+    public string AiClaudeModel { get; set; } = "";
+    public string AiCodexModel { get; set; } = "";
     public string AiApiRouteUrl { get; set; } = "";
     public string AiApiRouteBase { get; set; } = "";
     public bool AiApiRouteAnthropic { get; set; }
@@ -120,7 +131,7 @@ public sealed class AppSettings
     public int SettingsVersion { get; set; }
 
     [JsonIgnore]
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
 
     /// <summary>
     /// Which toggleable tabs show in the nav, in display order. Settings is
@@ -211,6 +222,24 @@ public sealed class AppSettings
             // v4 added the AI assistant tab.
             if (!EnabledTabs.Contains(ViewKind.Assistant)) EnabledTabs.Add(ViewKind.Assistant);
         }
+        if (SettingsVersion < 5)
+        {
+            // v5 turned the single API/CLI configuration into account pools.
+            if (AiApiUrl.Length > 0 || AiApiKey.Length > 0 || AiApiModel.Length > 0)
+            {
+                var acc = new WinIsland.Services.AiAccount
+                {
+                    Provider = WinIsland.Services.AiProvider.Api, ApiUrl = AiApiUrl, ApiModel = AiApiModel, Key = AiApiKey,
+                    RouteUrl = AiApiRouteUrl, RouteBase = AiApiRouteBase, RouteAnthropic = AiApiRouteAnthropic, RouteBearer = AiApiRouteBearer,
+                };
+                AiAccounts = new List<WinIsland.Services.AiAccount>(AiAccounts) { acc };
+                AiActive[nameof(WinIsland.Services.AiProvider.Api)] = acc.Id;
+            }
+            if (AiClaudeModel.Length > 0) AiServiceModels[nameof(WinIsland.Services.AiProvider.Claude)] = AiClaudeModel;
+            if (AiCodexModel.Length > 0) AiServiceModels[nameof(WinIsland.Services.AiProvider.Codex)] = AiCodexModel;
+            AiApiUrl = AiApiModel = AiApiKey = AiClaudeModel = AiCodexModel = AiApiRouteUrl = AiApiRouteBase = "";
+            AiApiRouteAnthropic = AiApiRouteBearer = false;
+        }
         EnabledTabs.Sort((x, y) =>
             Array.IndexOf(ToggleableTabs, x).CompareTo(Array.IndexOf(ToggleableTabs, y)));
         SettingsVersion = CurrentVersion;
@@ -275,8 +304,47 @@ public static class Loc
         ["ai.err.nocodex"] = "O Codex não foi encontrado neste PC. Instale com: winget install OpenAI.Codex",
         ["ai.err.claudelogin"] = "O Claude Code não está conectado. Abra um terminal, rode claude e faça login.",
         ["ai.err.codexlogin"] = "O Codex não conseguiu entrar na sua conta. Abra um terminal e rode codex login.",
-        ["ai.err.noapi"] = "Configure a URL e o modelo da API em Ajustes > Assistente.",
+        ["ai.err.noapi"] = "Adicione uma conta de API com URL e modelo nos ajustes do assistente (a engrenagem ao lado do campo).",
         ["ai.err.badurl"] = "A URL da API é inválida. Use algo como https://api.openai.com/v1",
+        ["ai.err.notinstalled"] = "O {0} não foi encontrado neste PC (procurei o comando {1}). Instale e tente de novo.",
+        ["ai.err.nocmd"] = "Defina o comando do agente ACP nos ajustes do assistente, por exemplo: goose acp",
+        ["ai.err.notfound"] = "Não achei o programa {0}. Confira o comando nos ajustes do assistente.",
+        ["ai.err.acplogin"] = "O {0} pediu login nesta conta. Nos ajustes do assistente, toque em Fazer login.",
+        ["ai.err.acpexit"] = "O agente fechou sem responder",
+        ["ai.err.timeout"] = "o agente demorou demais para responder",
+        ["ai.err.tool"] = "O agente tentou usar uma ferramenta (editar arquivos ou rodar comandos) e foi parado: aqui ele só conversa.",
+        ["ai.err.refusal"] = "O modelo se recusou a responder.",
+        ["ai.pool.switch"] = "Conta no limite, usando {0}",
+        ["ai.settings"] = "Ajustes do assistente",
+        ["ai.svc.api"] = "API compatível",
+        ["ai.svc.acp"] = "Outro agente (ACP)",
+        ["ai.section.service"] = "Serviço",
+        ["ai.section.accounts"] = "Contas",
+        ["ai.section.account"] = "Conta selecionada",
+        ["ai.section.agent"] = "Agente",
+        ["ai.section.options"] = "Opções",
+        ["ai.api.none"] = "Nenhuma conta",
+        ["ai.acc.pc"] = "Este PC",
+        ["ai.acc.n"] = "Conta {0}",
+        ["ai.acc.add"] = "Adicionar conta",
+        ["ai.acc.name"] = "Nome",
+        ["ai.acc.count"] = "{0} contas",
+        ["ai.acc.login"] = "Fazer login",
+        ["ai.acc.terminal"] = "Abrir terminal desta conta",
+        ["ai.acc.remove"] = "Remover conta",
+        ["ai.acc.confirm"] = "Toque de novo para remover",
+        ["ai.acc.resting"] = "No limite até {0}",
+        ["ai.acc.optional"] = "Opcional",
+        ["ai.acc.apikey"] = "Chave de API",
+        ["ai.acc.loginfailed"] = "Não deu para abrir o terminal",
+        ["ai.cmd"] = "Comando",
+        ["ai.failover"] = "Revezar contas no limite",
+        ["ai.models.acpnone"] = "O agente não listou modelos. Digite o nome e aperte Enter.",
+        ["footer.ai.pc"] = "Usa o login normal do {0} neste PC. Contas novas ganham um perfil próprio: toque em Fazer login para entrar nelas.",
+        ["footer.ai.profile"] = "Esta conta tem um perfil separado do {0}. Toque em Fazer login para entrar (abre um terminal só desta conta).",
+        ["footer.ai.key"] = " Uma chave de API, se definida, é usada no lugar do login.",
+        ["footer.ai.acp"] = "Qualquer agente compatível com o Agent Client Protocol: goose acp, kimi --acp, npx @zed-industries/claude-code-acp… Ele roda numa pasta vazia, sem acesso aos seus arquivos.",
+        ["footer.ai.options"] = "Quando uma conta bate o limite de uso ou perde o login antes de responder, a pergunta vai para a próxima conta do serviço e a primeira descansa por 30 minutos. Os agentes só conversam: o WinIsland recusa qualquer ferramenta que eles peçam.",
         ["section.assistant"] = "Assistente",
         ["ai.provider"] = "Usar",
         ["ai.cli.found"] = "Instalado",
@@ -526,8 +594,47 @@ public static class Loc
         ["ai.err.nocodex"] = "Codex isn't installed on this PC. Install it with: winget install OpenAI.Codex",
         ["ai.err.claudelogin"] = "Claude Code isn't signed in. Open a terminal, run claude and log in.",
         ["ai.err.codexlogin"] = "Codex couldn't sign in to your account. Open a terminal and run codex login.",
-        ["ai.err.noapi"] = "Set the API URL and model in Settings > Assistant.",
+        ["ai.err.noapi"] = "Add an API account with a URL and model in the assistant settings (the gear next to the prompt).",
         ["ai.err.badurl"] = "The API URL is invalid. Use something like https://api.openai.com/v1",
+        ["ai.err.notinstalled"] = "{0} isn't installed on this PC (looked for the {1} command). Install it and try again.",
+        ["ai.err.nocmd"] = "Set the ACP agent's command in the assistant settings, e.g. goose acp",
+        ["ai.err.notfound"] = "Couldn't find the program {0}. Check the command in the assistant settings.",
+        ["ai.err.acplogin"] = "{0} asked to log in to this account. In the assistant settings, tap Log in.",
+        ["ai.err.acpexit"] = "The agent closed without answering",
+        ["ai.err.timeout"] = "the agent took too long to answer",
+        ["ai.err.tool"] = "The agent tried to use a tool (edit files or run commands) and was stopped: here it only chats.",
+        ["ai.err.refusal"] = "The model refused to answer.",
+        ["ai.pool.switch"] = "Account at its limit, using {0}",
+        ["ai.settings"] = "Assistant settings",
+        ["ai.svc.api"] = "Compatible API",
+        ["ai.svc.acp"] = "Other agent (ACP)",
+        ["ai.section.service"] = "Service",
+        ["ai.section.accounts"] = "Accounts",
+        ["ai.section.account"] = "Selected account",
+        ["ai.section.agent"] = "Agent",
+        ["ai.section.options"] = "Options",
+        ["ai.api.none"] = "No account",
+        ["ai.acc.pc"] = "This PC",
+        ["ai.acc.n"] = "Account {0}",
+        ["ai.acc.add"] = "Add account",
+        ["ai.acc.name"] = "Name",
+        ["ai.acc.count"] = "{0} accounts",
+        ["ai.acc.login"] = "Log in",
+        ["ai.acc.terminal"] = "Open this account's terminal",
+        ["ai.acc.remove"] = "Remove account",
+        ["ai.acc.confirm"] = "Tap again to remove",
+        ["ai.acc.resting"] = "At its limit until {0}",
+        ["ai.acc.optional"] = "Optional",
+        ["ai.acc.apikey"] = "API key",
+        ["ai.acc.loginfailed"] = "Couldn't open the terminal",
+        ["ai.cmd"] = "Command",
+        ["ai.failover"] = "Rotate accounts at their limit",
+        ["ai.models.acpnone"] = "The agent listed no models. Type the name and press Enter.",
+        ["footer.ai.pc"] = "Uses {0}'s normal login on this PC. New accounts get their own profile: tap Log in to sign them in.",
+        ["footer.ai.profile"] = "This account has its own {0} profile. Tap Log in to sign in (opens a terminal for this account only).",
+        ["footer.ai.key"] = " An API key, when set, is used instead of the login.",
+        ["footer.ai.acp"] = "Any agent that speaks the Agent Client Protocol: goose acp, kimi --acp, npx @zed-industries/claude-code-acp… It runs in an empty folder, with no access to your files.",
+        ["footer.ai.options"] = "When an account hits its usage limit or loses its login before answering, the question moves to the service's next account and the first one rests for 30 minutes. The agents only chat: WinIsland refuses any tool they ask for.",
         ["section.assistant"] = "Assistant",
         ["ai.provider"] = "Use",
         ["ai.cli.found"] = "Installed",

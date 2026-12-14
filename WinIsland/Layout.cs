@@ -41,7 +41,7 @@ public static class Layout
             ViewKind.Clipboard => (ExpandedW, 312),
             ViewKind.Tray => (ExpandedW, 300),
             ViewKind.Settings => (ExpandedW, 420),
-            ViewKind.Assistant => (AssistantW, AssistantH),
+            ViewKind.Assistant => AssistantCompact(s) ? (AssistantW, NavH + AssistantBarBody(s)) : (AssistantW, AssistantH),
             _ => (ExpandedW, 220),
         };
     }
@@ -62,6 +62,26 @@ public static class Layout
     }
 
     public const float MicDotW = 16;
+
+    /// <summary>
+    /// The assistant shows just the prompt bar until there is a conversation
+    /// (a sent message, an answer on its way or an error) or its settings open.
+    /// </summary>
+    public static bool AssistantCompact(AppState s)
+    {
+        if (s.AiSettingsOpen) return false;
+        var ai = s.Ai;
+        return ai.Messages.Length == 0 && !ai.Busy && ai.Error == null;
+    }
+
+    // Prompt bar: padding + a field that grows a line at a time (up to 4).
+    public const float AiBarPad = 12, AiFieldBase = 20, AiLine = 19.5f, AiClipRowH = 42;
+
+    public static bool AiClipMenuOn(AppState s) => s.AiClipMenu && !string.IsNullOrWhiteSpace(s.ClipText);
+
+    /// <summary>Height of the assistant body in prompt-bar mode (above the tab bar).</summary>
+    public static float AssistantBarBody(AppState s) =>
+        AiBarPad * 2 + AiFieldBase + Math.Clamp(s.AiInputLines, 1, 4) * AiLine + (AiClipMenuOn(s) ? AiClipRowH : 0);
 
     // Minimal mode: the closed island as a thin bar while a window sits under it.
     public const float MinimalH = 6, MinimalHFloating = 5;

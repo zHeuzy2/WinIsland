@@ -66,26 +66,28 @@ internal static class Snapshot
         {
             int pw = (int)(Layout.WinW * Scale), ph = (int)(Layout.WinH * Scale);
             using var surface = SKSurface.Create(new SKImageInfo(pw, ph, SKColorType.Bgra8888, SKAlphaType.Premul));
-            var (cw, ch) = Layout.Compact(state);
-            var (ew, eh) = Layout.Expanded(state);
             float e = morph >= 0 ? morph : (expanded ? 1f : 0f);
-            float w = (cw + (ew - cw) * e) * Scale, h = (ch + (eh - ch) * e) * Scale;
-            if (shrink > 0)
-            {
-                var (mw, mh) = Layout.Minimal(state);
-                w = (cw + (mw - cw) * shrink) * Scale;
-                h = (ch + (mh - ch) * shrink) * Scale;
-            }
-            float cx = pw / 2f, top = Layout.Top(state) * Scale;
-            var rect = new SKRect(cx - w / 2, top, cx + w / 2, top + h);
 
-            // Let eased values settle (view fade, theme color, toggles).
+            // Let eased values settle (view fade, theme color, toggles). Sizes
+            // are read every frame, like the window does: some depend on what
+            // the renderer laid out (the assistant's prompt lines).
             double t = clock;
             int frames = change != null ? 60 + after : 90;
             for (int i = 0; i < frames; i++)
             {
                 if (change != null && i == 60) change();
                 t += 1 / 60.0;
+                var (cw, ch) = Layout.Compact(state);
+                var (ew, eh) = Layout.Expanded(state);
+                float w = (cw + (ew - cw) * e) * Scale, h = (ch + (eh - ch) * e) * Scale;
+                if (shrink > 0)
+                {
+                    var (mw, mh) = Layout.Minimal(state);
+                    w = (cw + (mw - cw) * shrink) * Scale;
+                    h = (ch + (mh - ch) * shrink) * Scale;
+                }
+                float cx = pw / 2f, top = Layout.Top(state) * Scale;
+                var rect = new SKRect(cx - w / 2, top, cx + w / 2, top + h);
                 surface.Canvas.Clear(new SKColor(46, 52, 64));
                 renderer.Render(surface.Canvas, rect, Scale, e, new List<HitRegion>(), t,
                     new SKSize(cw * Scale, ch * Scale), new SKSize(ew * Scale, eh * Scale));
@@ -289,14 +291,23 @@ internal static class Snapshot
         // ---- assistant ----
         state.View = ViewKind.Assistant;
         state.ClipText = "The James Webb Space Telescope captured new images of a distant galaxy cluster.";
-        Shot("assistant-empty", true);
+        Shot("assistant-bar", true);
+        state.AiClipMenu = true;
+        Shot("assistant-bar-clip", true);
+        state.AiClipMenu = false;
+        state.FocusId = "ai";
+        state.AiInput.Set("Explica a diferença entre Sort-Object e Sort, e quando usar cada um deles no dia a dia, com exemplos curtos");
+        Shot("assistant-bar-typing", true);
+        state.FocusId = null;
+        state.AiInput.Clear();
         var msgs = new[]
         {
             new WinIsland.Services.AiMessage(true, "Como faço pra listar arquivos grandes no PowerShell?"),
             new WinIsland.Services.AiMessage(false, "Use o **Get-ChildItem** com `-Recurse` e ordene pelo tamanho:\n\n```powershell\nGet-ChildItem -Recurse -File |\n  Sort-Object Length -Descending |\n  Select-Object -First 10 Name, Length\n```\n\n- `-File` ignora pastas\n- `-First 10` mostra os *10 maiores*\n\nVeja também [a documentação](https://learn.microsoft.com)."),
             new WinIsland.Services.AiMessage(true, "Valeu! E pra apagar os temporários?"),
         };
-        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Thinking };
+        state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Thinking,
+            Note = "Conta no limite, usando Trabalho" };
         Shot("assistant-thinking", true);
         state.Ai = new WinIsland.Services.AiSnapshot { Messages = msgs, Status = WinIsland.Services.AiStatus.Streaming,
             Partial = "## Temporários\n\n1. Abra **Configurações > Sistema > Armazenamento**\n2. Clique em Arquivos temporários e marque o que quer apagar" };
@@ -310,21 +321,47 @@ internal static class Snapshot
         Shot("assistant-typing", true);
         state.FocusId = null;
         state.AiInput.Clear();
-        state.Ai = new WinIsland.Services.AiSnapshot();
 
-        state.View = ViewKind.Settings;
-        state.Scroll[(int)ViewKind.Settings] = 470 * Scale;
-        Shot("settings-assistant", true);
+        // Assistant settings page: a CLI with a pool of three accounts, one resting.
+        state.AiSettingsOpen = true;
+        var st = state.Settings;
+        var work = new WinIsland.Services.AiAccount { Provider = WinIsland.Services.AiProvider.Claude, Name = "Trabalho", Isolated = true };
+        var extra = new WinIsland.Services.AiAccount { Provider = WinIsland.Services.AiProvider.Claude, Name = "Max 2", Isolated = true };
+        st.AiAccounts = new List<WinIsland.Services.AiAccount>
+        {
+            WinIsland.Services.AiCatalog.DefaultAccount(WinIsland.Services.AiProvider.Claude), work, extra,
+        };
+        st.AiActive["Claude"] = work.Id;
+        state.AiCooldowns = new Dictionary<string, DateTime> { [extra.Id] = DateTime.UtcNow.AddMinutes(25) };
+        Shot("assistant-settings", true);
+        state.Scroll[(int)ViewKind.Assistant] = 380 * Scale;
+        Shot("assistant-settings-accounts", true);
+        state.Scroll[(int)ViewKind.Assistant] = 2000 * Scale;
+        Shot("assistant-settings-bottom", true);
+
         state.Settings.AiProvider = WinIsland.Services.AiProvider.Api;
-        state.Settings.AiApiUrl = "https://openrouter.ai/api/v1";
+        var apiAcc = new WinIsland.Services.AiAccount
+        {
+            Provider = WinIsland.Services.AiProvider.Api, ApiUrl = "https://openrouter.ai/api/v1", ApiModel = "openai/gpt-4o-mini",
+        };
+        st.AiAccounts = new List<WinIsland.Services.AiAccount>(st.AiAccounts) { apiAcc,
+            new() { Provider = WinIsland.Services.AiProvider.Api, Name = "Groq", ApiUrl = "https://api.groq.com/openai/v1", ApiModel = "llama-3.3-70b" } };
+        st.AiActive["Api"] = apiAcc.Id;
         state.FocusId = "ai.model";
         state.FieldEdit.Set("gpt");
         state.AiModels = new[] { "anthropic/claude-sonnet", "openai/gpt-4o", "openai/gpt-4o-mini", "openai/gpt-4.1", "openai/gpt-4.1-mini", "openai/gpt-5", "openai/gpt-5-mini", "openai/gpt-oss-120b" };
-        state.Settings.AiApiModel = "openai/gpt-4o-mini";
-        Shot("settings-assistant-api", true);
+        state.Scroll[(int)ViewKind.Assistant] = 380 * Scale;
+        Shot("assistant-settings-api", true);
         state.FocusId = null;
+        state.FieldEdit.Clear();
+        state.Settings.AiProvider = WinIsland.Services.AiProvider.Acp;
+        state.Settings.AiAcpCommand = "goose acp";
+        state.Scroll[(int)ViewKind.Assistant] = 300 * Scale;
+        Shot("assistant-settings-acp", true);
         state.Settings.AiProvider = WinIsland.Services.AiProvider.Claude;
-        state.Scroll[(int)ViewKind.Settings] = 0;
+        state.AiSettingsOpen = false;
+        state.Scroll[(int)ViewKind.Assistant] = 0;
+        state.Ai = new WinIsland.Services.AiSnapshot();
 
         state.View = ViewKind.Music;
         Shot("morph-35", false, 0.35f);
@@ -498,6 +535,13 @@ internal static class Snapshot
     public void AiCopy(string text) { }
     public void SetAiProvider(WinIsland.Services.AiProvider provider) { }
     public void SetAiHotkey(bool enabled) { }
+    public void SetAiFailover(bool enabled) { }
+    public void AiToggleSettings() { }
+    public void AiToggleClipMenu() { }
+    public void AiAddAccount() { }
+    public void AiSelectAccount(string id) { }
+    public void AiRemoveAccount(string id) { }
+    public void AiLogin() { }
     public void BeginEditField(string id) { }
     public void CommitField() { }
     public void PickModel(string id) { }

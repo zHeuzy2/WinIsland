@@ -90,6 +90,13 @@ public interface IIslandActions
     void AiCopy(string text);
     void SetAiProvider(WinIsland.Services.AiProvider provider);
     void SetAiHotkey(bool enabled);
+    void SetAiFailover(bool enabled);
+    void AiToggleSettings();
+    void AiToggleClipMenu();
+    void AiAddAccount();
+    void AiSelectAccount(string id);
+    void AiRemoveAccount(string id);
+    void AiLogin();
     void BeginEditField(string id);
     void CommitField();
     void PickModel(string id);
@@ -2131,9 +2138,6 @@ public sealed partial class Renderer
         y += rowH;
         y = Footer(Loc.T("footer.shrink"), y, b);
 
-        // ---- Assistant ----
-        y = DrawAssistantSettings(y, b);
-
         // ---- Music ----
         y = SectionHeader(Loc.T("section.music"), y, b);
         card = Card(y, rowH, b);
@@ -2620,13 +2624,14 @@ public sealed partial class Renderer
     // =====================================================================
 
     /// <summary>Clips to <paramref name="area"/> and returns the eased scroll offset to draw with.</summary>
-    private float BeginScroll(ViewKind v, SKRect area, float contentH)
+    /// <param name="key">Separate easing for another page sharing the view's scroll slot.</param>
+    private float BeginScroll(ViewKind v, SKRect area, float contentH, string? key = null)
     {
         float max = Math.Max(0, contentH - area.Height);
         _maxScroll[(int)v] = max;
         float target = Math.Clamp(_state.Scroll[(int)v], 0, max);
         _state.Scroll[(int)v] = target;
-        float shown = Anim("scroll." + v, target, 20);
+        float shown = Anim("scroll." + (key ?? v.ToString()), target, 20);
 
         _c.Save();
         _c.ClipRect(area);
@@ -2634,14 +2639,14 @@ public sealed partial class Renderer
         return shown;
     }
 
-    private void EndScroll(ViewKind v, SKRect area)
+    private void EndScroll(ViewKind v, SKRect area, string? key = null)
     {
         _regionClip = null;
         _c.Restore();
 
         float max = _maxScroll[(int)v];
         if (max <= 0.5f) return;
-        float scroll = _anim.TryGetValue("scroll." + v, out var s) ? s : 0;
+        float scroll = _anim.TryGetValue("scroll." + (key ?? v.ToString()), out var s) ? s : 0;
         float trackTop = area.Top + 6 * S, trackBottom = area.Bottom - 6 * S;
         float trackH = trackBottom - trackTop;
         float thumbH = Math.Max(24 * S, trackH * area.Height / (area.Height + max));
