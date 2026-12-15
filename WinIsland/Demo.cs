@@ -77,7 +77,13 @@ internal static class Demo
 
         float cx = FrameW / 2f;              // island center x (logical frame coords)
         float NavY(ViewKind v) => Layout.Expanded(StateFor(state, v)).h - 27;
-        float TabX(int i) => cx - 210 + 52.5f * (i + 0.5f);
+        // Same tab list and bar geometry as the renderer's nav (Settings always last).
+        var navTabs = AppSettings.ToggleableTabs.Where(v => state.Settings.EnabledTabs.Contains(v)).Append(ViewKind.Settings).ToList();
+        float TabX(ViewKind v)
+        {
+            float barW = Layout.ExpandedW - 20;
+            return cx - barW / 2 + barW / navTabs.Count * (navTabs.IndexOf(v) + 0.5f);
+        }
 
         Move(0.0, 610, 330);
         At(1.4, () => state.Media = trackA);
@@ -98,17 +104,17 @@ internal static class Demo
         Move(7.2, cx + 139, 122);             // "next"
         Click(7.45);
         At(7.45, () => { state.SkipDir = 1; state.SkipTicks = DateTime.UtcNow.Ticks; state.Media = trackB; });
-        Move(8.6, TabX(1), NavY(ViewKind.Music));
+        Move(8.6, TabX(ViewKind.Timer), NavY(ViewKind.Music));
         Click(8.85);
         At(8.85, () => { state.View = ViewKind.Timer; state.TimerRunning = true; });
-        Move(10.0, TabX(2), NavY(ViewKind.Timer));
+        Move(10.0, TabX(ViewKind.Tasks), NavY(ViewKind.Timer));
         Click(10.25);
         At(10.25, () => { state.View = ViewKind.Tasks; state.TimerRunning = false; });
         Move(10.9, cx + 40, 130);             // hover a task row
-        Move(11.5, TabX(4), NavY(ViewKind.Tasks));
+        Move(11.5, TabX(ViewKind.Monitor), NavY(ViewKind.Tasks));
         Click(11.75);
         At(11.75, () => state.View = ViewKind.Monitor);
-        Move(12.9, TabX(7), NavY(ViewKind.Monitor));
+        Move(12.9, TabX(ViewKind.Settings), NavY(ViewKind.Monitor));
         Click(13.15);
         At(13.15, () => state.View = ViewKind.Settings);
         Move(13.8, cx + 30, 220);
@@ -116,7 +122,7 @@ internal static class Demo
         At(14.5, () => state.Scroll[(int)ViewKind.Settings] = 330 * S);
         Move(15.3, cx + 30, 240);
         At(15.4, () => state.Scroll[(int)ViewKind.Settings] = 0);
-        Move(15.9, TabX(0), NavY(ViewKind.Settings));
+        Move(15.9, TabX(ViewKind.Music), NavY(ViewKind.Settings));
         Click(16.15);
         At(16.15, () => state.View = ViewKind.Music);
         Move(17.0, 650, 360);                 // away from the island
@@ -201,8 +207,113 @@ internal static class Demo
 
         pipe.Close();
         ffmpeg.WaitForExit();
-        handle.Free();
         Console.WriteLine($"Wrote {frameNo} frames to {Path.GetFullPath(outVideo)} (ffmpeg exit {ffmpeg.ExitCode})");
+
+        // ---- extra stills: tabs the walkthrough doesn't visit ----
+        void Still(string name, bool open, Action setup)
+        {
+            setup();
+            var (scw, sch) = Layout.Compact(state);
+            var (sew, seh) = Layout.Expanded(state);
+            float w = (open ? sew : scw) * S, h = (open ? seh : sch) * S;
+            var r = new SKRect(ww / 2f - w / 2, 0, ww / 2f + w / 2, h);
+            // A second of frames so the renderer's own easing settles.
+            for (int i = 0; i < 50; i++)
+            {
+                clock += 0.02;
+                if (state.Media.HasSession) state.Media.PosTicks = DateTime.UtcNow.Ticks;
+                win.Canvas.Clear(SKColors.Transparent);
+                renderer.Render(win.Canvas, r, S, open ? 1 : 0, new List<HitRegion>(), clock,
+                    new SKSize(scw * S, sch * S), new SKSize(sew * S, seh * S));
+            }
+            win.Canvas.Flush();
+            var fc = frame.Canvas;
+            fc.DrawImage(bgImage, 0, 0);
+            using (var island = win.Snapshot()) fc.DrawImage(island, winOffX * S, 0);
+            fc.Flush();
+            using var img = frame.Snapshot();
+            Save(img, Path.Combine(stillsDir, name + ".png"));
+        }
+
+        state.PointerInside = false;
+        state.PointerX = state.PointerY = -1000;
+        state.Media = trackB;
+        state.Media.PositionSec = 80;
+
+        var lrc = "[00:30.10] Waiting in a car\n[00:34.37] Waiting for a ride in the dark\n[00:38.88] The night city grows\n"
+            + "[00:43.33] Look at the horizon glow\n[01:14.23] Waiting in a car\n[01:18.88] Waiting for a ride in the dark\n"
+            + "[01:23.26] Drinking in the lounge\n[01:27.82] Following the neon signs\n[01:32.47] Waiting for a roar\n";
+        Still("lyrics", true, () =>
+        {
+            state.View = ViewKind.Music;
+            state.Lyrics = new LyricsSnapshot { Key = trackB.ArtKey, Status = LyricsStatus.Synced, Lines = LyricsService.ParseLrc(lrc) };
+            state.LyricsOpen = true;
+            state.Media.IsPlaying = false;
+        });
+        Still("compact-lyrics", false, () => { state.Media.IsPlaying = true; });
+        state.LyricsOpen = false;
+        state.Lyrics = new LyricsSnapshot();
+
+        Still("agenda", true, () =>
+        {
+            // Fixed times, so the still reads the same whatever time it's rendered.
+            var tomorrow = DateTime.Today.AddDays(1);
+            state.View = ViewKind.Agenda;
+            state.Calendar = new CalendarSnapshot
+            {
+                Status = CalendarStatus.Ok, LastSync = DateTime.Now,
+                Events = new List<CalendarEvent>
+                {
+                    new() { Title = "Aniversário da Ana", Start = DateTime.Today, End = tomorrow, AllDay = true },
+                    new() { Title = "Design review", Location = "Google Meet", Start = tomorrow.AddHours(9.5), End = tomorrow.AddHours(10.25) },
+                    new() { Title = "Almoço com cliente", Location = "Restaurante Fasano", Start = tomorrow.AddHours(12.5), End = tomorrow.AddHours(14) },
+                    new() { Title = "Planejamento da sprint", Location = "Sala 3", Start = tomorrow.AddHours(15), End = tomorrow.AddHours(16) },
+                },
+            };
+        });
+        state.Calendar = new CalendarSnapshot();
+        Still("clipboard", true, () => state.View = ViewKind.Clipboard);
+        Still("notifications", true, () => state.View = ViewKind.Notifications);
+
+        var alert = new AlertInfo
+        {
+            Title = "Ana Souza", Subtitle = "Bora almoçar hoje? Tô saindo agora",
+            Image = NotificationService.Monogram("WhatsApp"), AppIcon = true, Accent = new SKColor(48, 209, 88),
+        };
+        Still("compact-notification", false, () => state.SetAlert(alert, 60000));
+        state.SetAlert(alert, -1);
+
+        Still("tray", true, () =>
+        {
+            state.View = ViewKind.Tray;
+            state.Tray = new TrayStore(() => { }, persist: false);
+            string root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", ".."));
+            state.Tray.Add(new[] { "README.md", "WinIsland\\demo\\assets\\cover-a.jpg", "WinIsland\\demo\\assets\\cover-b.jpg",
+                "WinIsland\\logo.ico", "installer", "build-release.ps1" }.Select(p => Path.Combine(root, p)).Reverse());
+            Thread.Sleep(1500); // thumbnails load in the background
+        });
+        Still("incoming", true, () => state.Incoming = new IncomingRequest
+        {
+            From = "Galaxy S23 do Gui", FileCount = 3, TotalBytes = 4_400_000, FirstName = "IMG_20261213_1830.jpg", Via = "Quick Share", Pin = "9250",
+            Names = new List<string> { "IMG_20261213_1830.jpg", "VID_20261213_1832.mp4", "Comprovante.pdf" }, CreatedUtc = DateTime.UtcNow.AddSeconds(-6),
+        });
+        state.Incoming = null;
+
+        Still("assistant", true, () =>
+        {
+            state.View = ViewKind.Assistant;
+            state.Ai = new AiSnapshot
+            {
+                Messages = new[]
+                {
+                    new AiMessage(true, "Como faço pra listar arquivos grandes no PowerShell?"),
+                    new AiMessage(false, "Use o **Get-ChildItem** com `-Recurse` e ordene pelo tamanho:\n\n```powershell\nGet-ChildItem -Recurse -File |\n  Sort-Object Length -Descending |\n  Select-Object -First 10 Name, Length\n```\n\n- `-File` ignora pastas\n- `-First 10` mostra os *10 maiores*"),
+                },
+            };
+        });
+        state.Ai = new AiSnapshot();
+        handle.Free();
+        Console.WriteLine("Wrote stills to " + Path.GetFullPath(stillsDir));
     }
 
     private static AppState StateFor(AppState s, ViewKind v)
